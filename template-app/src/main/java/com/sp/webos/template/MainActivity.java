@@ -2,8 +2,10 @@ package com.sp.webos.template;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.DownloadManager;
 import android.app.PictureInPictureParams;
+import android.content.ContentValues;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -14,16 +16,22 @@ import android.util.Rational;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.provider.MediaStore;
 import android.text.TextUtils;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.webkit.CookieManager;
-import android.webkit.DownloadListener;
 import android.webkit.GeolocationPermissions;
 import android.webkit.JavascriptInterface;
+import android.net.http.SslError;
+import android.webkit.SslErrorHandler;
+import android.webkit.WebResourceError;
 import android.webkit.PermissionRequest;
 import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
@@ -39,22 +47,24 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ListView;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
-import java.util.HashSet;
-import java.util.LinkedHashSet;
-import java.util.Set;
+import java.net.URLDecoder;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -76,6 +86,15 @@ public class MainActivity extends Activity {
 
     private WebView webView;
     private FrameLayout rootLayout;
+    private FrameLayout webFrame;
+    private LinearLayout browserBar;
+    private ProgressBar loadProgress;
+    private EditText addressBox;
+    private Button btnBack, btnForward, btnReload;
+    private boolean pageLoading;
+    private View errorOverlay;
+    private TextView errorText;
+    private String lastFailedUrl;
 
     private ValueCallback<Uri[]> filePathCallback;
     private PermissionRequest pendingWebRequest;
@@ -94,26 +113,19 @@ public class MainActivity extends Activity {
     // jate hain, taaki v5.3 se bane apps bilkul waise hi chalein.
     private String cfgType = "html";
     private String cfgUrl = "";
-    private boolean featCustomCode;
     private JSONObject cfgPanelDefaults;
-    private JSONArray cfgDefaultScripts;
     private boolean cfgSeedFull, cfgSeedAd, cfgSeedHist, cfgSeedGest, cfgSeedNight;
     private boolean cfgSeedHasFull, cfgSeedHasAd, cfgSeedHasHist, cfgSeedHasGest, cfgSeedHasNight;
 
     // ---- Panel ki LIVE haalat (sp_panel prefs ke mirror fields) ----
     private static final String PANEL_PREFS = "sp_panel";
-    private boolean pNight, pFull, pBg, pPip, pAd, pGest, pHist, pDesk;
-    private final Set<String> pApplied = new LinkedHashSet<>();
-    private JSONArray pUserScripts = new JSONArray();
-    private JSONArray presetsCache;
-
-    private String injectJsCache;
+    private boolean pNight, pFull, pBg, pPip, pAd, pGest, pHist, pDesk, pBar;
     private String defaultUa;
     private boolean inPip;
     private boolean bgServiceOn;
     private boolean panelReloadNeeded;
     private View panelOverlay;
-    private int panelTab = 0; // 0=History, 1=Scripts, 2=Script jodo, 3=App Lock
+    private int panelTab = 0; // 0=History, 1=App Lock
     // v6.1: App Lock (app level) — haalat sp_panel me (lock on/off +
     // PIN ka SHA-256 hash; asli PIN kabhi save nahi hota).
     private boolean pLock;
@@ -138,7 +150,28 @@ public class MainActivity extends Activity {
 
         rootLayout = new FrameLayout(this);
         webView = new WebView(this);
-        rootLayout.addView(webView, new FrameLayout.LayoutParams(
+        // v6.2: upar browser bar (back/forward/reload/address) +
+        // loading progress, neeche WebView. Panel/lock overlays
+        // rootLayout par hi aate hain (poori screen dhakte hain);
+        // ⭐ star webFrame ke top-right kone me rehta hai taaki
+        // address bar se na takraye.
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        browserBar = buildBrowserBar();
+        column.addView(browserBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        loadProgress = new ProgressBar(this, null,
+                android.R.attr.progressBarStyleHorizontal);
+        loadProgress.setMax(100);
+        loadProgress.setVisibility(View.GONE);
+        column.addView(loadProgress, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(3)));
+        webFrame = new FrameLayout(this);
+        webFrame.addView(webView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        column.addView(webFrame, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        rootLayout.addView(column, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(rootLayout);
 
@@ -157,22 +190,120 @@ public class MainActivity extends Activity {
         s.setSupportZoom(true);
         s.setBuiltInZoomControls(true);
         s.setDisplayZoomControls(false);
-        s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+        // v6.2 "could not load" ilaaj: jo page Chrome me khulta hai
+        // woh yahan bhi khule — cookies (third-party samet, login
+        // wali sites ke liye), windows/popups, images, text encoding
+        // sab browser jaisa. Mixed content hamesha allow hai: kuchh
+        // https pages http resources mangte hain aur compatibility
+        // mode unhe rok kar page tod deta tha (trade-off: halki si
+        // security kam, lekin ye user ke apne chune hue pages hain).
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
+        s.setJavaScriptCanOpenWindowsAutomatically(true);
+        s.setSupportMultipleWindows(true);
+        s.setLoadsImagesAutomatically(true);
+        s.setBlockNetworkImage(false);
+        s.setBlockNetworkLoads(false);
+        s.setDefaultTextEncodingName("UTF-8");
+        s.setTextZoom(100);
+        if (Build.VERSION.SDK_INT >= 26) s.setSafeBrowsingEnabled(true);
+        CookieManager cm = CookieManager.getInstance();
+        cm.setAcceptCookie(true);
+        cm.setAcceptThirdPartyCookies(webView, true);
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
-                if (url.startsWith("http://") || url.startsWith("https://")
-                        || url.startsWith("file://") || url.startsWith("about:")) {
+                if (url == null) return true;
+                String u = url.toLowerCase(Locale.ROOT);
+                if (u.startsWith("http://") || u.startsWith("https://")
+                        || u.startsWith("file://") || u.startsWith("about:")
+                        || u.startsWith("blob:") || u.startsWith("data:")) {
                     return false; // load inside the WebView
                 }
-                // tel:, mailto:, sms:, geo:, intent:, market: -> hand to Android
+                // tel:, mailto:, sms:, geo:, intent:, market: -> Android ko do.
+                // intent:// ke andar chhupa browser_fallback_url bhi try karo.
                 try {
+                    if (u.startsWith("intent:")) {
+                        Intent intent = Intent.parseUri(url, Intent.URI_INTENT_SCHEME);
+                        try {
+                            startActivity(intent);
+                            return true;
+                        } catch (Exception e) {
+                            String fb = intent.getStringExtra("browser_fallback_url");
+                            if (fb != null && !fb.isEmpty()) view.loadUrl(fb);
+                            return true;
+                        }
+                    }
                     startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
-                } catch (Exception ignored) {
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this,
+                            "Ye link khul nahi paya: " + url, Toast.LENGTH_LONG).show();
                 }
                 return true;
+            }
+
+            @Override
+            public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                super.onPageStarted(view, url, favicon);
+                pageLoading = true;
+                hideError();
+                updateBrowserBar(url);
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request,
+                                        WebResourceError error) {
+                super.onReceivedError(view, request, error);
+                // Sirf main page ki galti par error screen — chhoti
+                // sub-resource fail ho to page phir bhi chalta rahe.
+                if (request != null && request.isForMainFrame()) {
+                    String msg = error == null ? "" : String.valueOf(error.getDescription());
+                    showError(request.getUrl() == null ? view.getUrl()
+                            : request.getUrl().toString(), msg);
+                }
+            }
+
+            @Override
+            public void onReceivedHttpError(WebView view, WebResourceRequest request,
+                                            WebResourceResponse errorResponse) {
+                super.onReceivedHttpError(view, request, errorResponse);
+                // Server ne jawab diya hai (404/403 jaisa) — page ka
+                // apna message hi dikhega, upar se sirf chhoti khabar.
+                if (request != null && request.isForMainFrame()
+                        && errorResponse != null && errorResponse.getStatusCode() >= 400) {
+                    Toast.makeText(MainActivity.this,
+                            "Server jawab: HTTP " + errorResponse.getStatusCode(),
+                            Toast.LENGTH_SHORT).show();
+                }
+            }
+
+            @Override
+            public void onReceivedSslError(WebView view, SslErrorHandler handler,
+                                           SslError error) {
+                // Andha proceed NAHI: user ko saaf batao aur faisla
+                // usi ka. Cancel = page nahi khulega (surakshit).
+                String what = "certificate me dikkat hai";
+                if (error != null) {
+                    switch (error.getPrimaryError()) {
+                        case SslError.SSL_EXPIRED: what = "certificate ki miyaad khatm ho gayi hai"; break;
+                        case SslError.SSL_IDMISMATCH: what = "certificate is website ke naam se mel nahi khata"; break;
+                        case SslError.SSL_NOTYETVALID: what = "certificate abhi chalu nahi hua hai"; break;
+                        case SslError.SSL_UNTRUSTED: what = "certificate bharosemand nahi hai"; break;
+                        default: break;
+                    }
+                }
+                String host = "";
+                try { host = Uri.parse(error.getUrl()).getHost(); } catch (Exception ignored) { }
+                new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("⚠️ Suraksha chetaavni")
+                        .setMessage((host == null || host.isEmpty() ? "Is website" : host)
+                                + " ka " + what + ".\n\nAage badhna jokhim bhara ho sakta hai "
+                                + "(password/bank wali site par bilkul nahi). Phir bhi kholoon?")
+                        .setPositiveButton("Phir bhi kholo", (d, w) -> handler.proceed())
+                        .setNegativeButton("Cancel", (d, w) -> handler.cancel())
+                        .setOnCancelListener(d -> handler.cancel())
+                        .show();
             }
 
             @Override
@@ -202,6 +333,7 @@ public class MainActivity extends Activity {
             public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
                 super.doUpdateVisitedHistory(view, url, isReload);
                 if (pHist && !isReload) recordHistory(url, view.getTitle());
+                updateBrowserBar(url);
             }
 
             @Override
@@ -209,10 +341,10 @@ public class MainActivity extends Activity {
                 super.onPageFinished(view, url);
                 // Title ab pakka mil gaya hoga — history entry tazaa karo.
                 if (pHist) recordHistory(url, view.getTitle());
-                // v6.0: night mode + build-time custom code + panel scripts.
-                if (pNight) injectDarkMode(view);
-                if (featCustomCode) injectCustomCode(view);
-                injectAppliedScripts(view);
+                pageLoading = false;
+                updateBrowserBar(url);
+                // Night mode: naye page par bhi (bina reload ke).
+                if (pNight) applyNightCss(view, true);
                 // Ask for the notifications permission once, like browsers do.
                 if (!notifyAsked && Build.VERSION.SDK_INT >= 33
                         && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
@@ -225,6 +357,43 @@ public class MainActivity extends Activity {
         });
 
         webView.setWebChromeClient(new WebChromeClient() {
+
+            @Override
+            public void onProgressChanged(WebView view, int newProgress) {
+                super.onProgressChanged(view, newProgress);
+                if (loadProgress != null) {
+                    loadProgress.setProgress(newProgress);
+                    loadProgress.setVisibility(newProgress >= 100 ? View.GONE : View.VISIBLE);
+                }
+                if (newProgress >= 100) pageLoading = false;
+                updateReloadButton();
+            }
+
+            @Override
+            public boolean onCreateWindow(WebView view, boolean isDialog,
+                                          boolean isUserGesture, android.os.Message resultMsg) {
+                // target=_blank / window.open — nayi window ki jagah
+                // wahi page isi WebView me kholo (link gum nahi hoga).
+                WebView.HitTestResult hit = view.getHitTestResult();
+                String url = hit == null ? null : hit.getExtra();
+                if (url != null && !url.isEmpty()) {
+                    view.loadUrl(url);
+                    return true;
+                }
+                WebView temp = new WebView(MainActivity.this);
+                temp.setWebViewClient(new WebViewClient() {
+                    @Override
+                    public boolean shouldOverrideUrlLoading(WebView v, String u) {
+                        webView.loadUrl(u);
+                        return true;
+                    }
+                });
+                WebView.WebViewTransport transport =
+                        (WebView.WebViewTransport) resultMsg.obj;
+                transport.setWebView(temp);
+                resultMsg.sendToTarget();
+                return true;
+            }
 
             // ---- Camera / mic for WebRTC (getUserMedia) ----
             @Override
@@ -289,6 +458,11 @@ public class MainActivity extends Activity {
                 filePathCallback = callback;
                 try {
                     Intent intent = params.createIntent();
+                    // multiple wala input ho to picker me kai files
+                    // ek saath chunne do (pehli par long-press).
+                    if (params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE) {
+                        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                    }
                     startActivityForResult(
                             Intent.createChooser(intent, "File chuno"), REQ_FILE_CHOOSER);
                 } catch (Exception e) {
@@ -308,7 +482,7 @@ public class MainActivity extends Activity {
                 customView = view;
                 customViewCallback = callback;
                 view.setBackgroundColor(Color.BLACK);
-                rootLayout.addView(view, new FrameLayout.LayoutParams(
+                webFrame.addView(view, new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
                 webView.setVisibility(View.GONE);
                 getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -320,32 +494,9 @@ public class MainActivity extends Activity {
             }
         });
 
-        // ---- Downloads (links that point to files) ----
-        webView.setDownloadListener(new DownloadListener() {
-            @Override
-            public void onDownloadStart(String url, String userAgent, String contentDisposition,
-                                        String mimeType, long contentLength) {
-                try {
-                    String fileName = URLUtil.guessFileName(url, contentDisposition, mimeType);
-                    DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
-                    req.setMimeType(mimeType);
-                    req.addRequestHeader("User-Agent", userAgent);
-                    String cookie = CookieManager.getInstance().getCookie(url);
-                    if (cookie != null) req.addRequestHeader("Cookie", cookie);
-                    req.setTitle(fileName);
-                    req.setNotificationVisibility(
-                            DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-                    req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);
-                    DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
-                    if (dm != null) dm.enqueue(req);
-                    Toast.makeText(MainActivity.this,
-                            "⬇️ Download shuru: " + fileName, Toast.LENGTH_LONG).show();
-                } catch (Exception e) {
-                    Toast.makeText(MainActivity.this,
-                            "Download nahi ho paya: " + e.getMessage(), Toast.LENGTH_LONG).show();
-                }
-            }
-        });
+        // ---- Downloads (http/https/blob/data — v6.2) ----
+        webView.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) ->
+                startDownload(url, userAgent, contentDisposition, mimeType));
 
         // ---- SpWebOS JS bridge: notifications + background keep-alive ----
         NotifyHelper.ensureChannel(this);
@@ -354,9 +505,13 @@ public class MainActivity extends Activity {
         // ---- v6.0: panel state seed/load, phir LIVE vyavhaar ----
         seedPanelIfNeeded();
         loadPanelState();
-        defaultUa = s.getUserAgentString();
-        if (pDesk) {
-            s.setUserAgentString(DESKTOP_UA);
+        // Kuchh sites WebView wala "; wv" nishaan dekh kar page rok
+        // deti hain ("could not load") — Chrome jaisa UA rakho.
+        defaultUa = s.getUserAgentString().replace("; wv", "");
+        s.setUserAgentString(pDesk ? DESKTOP_UA : defaultUa);
+        applyNightMode();
+        if (browserBar != null) {
+            browserBar.setVisibility(pBar ? View.VISIBLE : View.GONE);
         }
         // v6.1: App Lock ON ho to app lock screen ke peeche se shuru
         // hota hai — jab tak PIN na khule, WebView INVISIBLE rehta
@@ -373,11 +528,440 @@ public class MainActivity extends Activity {
             webView.loadUrl("file:///android_asset/index.html");
         }
         installEdgeGestures();  // listener hamesha; gate panel state par hai
-        addSecretDot();         // dot ab HAR app me — yahi panel ka darwaza hai
+        addSecretStar();        // ⭐ star ab HAR app me — yahi panel ka darwaza hai
         updateBgService();      // BG Play default ON ho to service shuru
         if (sessionLocked) showLockScreen();  // v6.1: lock screen sabse upar
     }
 
+
+    // ---------------- v6.2: browser basic features
+
+    private Button barButton(String label) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextSize(15);
+        b.setMinHeight(0);
+        b.setMinWidth(0);
+        b.setPadding(dp(8), dp(6), dp(8), dp(6));
+        b.setTextColor(0xFF212121);
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(0xFFEEEEEE);
+        g.setCornerRadius(dp(8));
+        b.setBackground(g);
+        return b;
+    }
+
+    /** Upar wali browser bar: ◀ peeche, ▶ aage, ↻/✖ reload/stop,
+     *  address/search box aur Go. Panel ke 🌐 Browser Bar toggle
+     *  se chhupti/dikhti hai (URL apps me default ON). */
+    private LinearLayout buildBrowserBar() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setBackgroundColor(0xFFFAFAFA);
+        bar.setPadding(dp(6), dp(6), dp(6), dp(6));
+
+        btnBack = barButton("◀");
+        btnBack.setContentDescription("Peeche");
+        btnBack.setOnClickListener(v -> { if (webView.canGoBack()) webView.goBack(); });
+        bar.addView(btnBack);
+
+        btnForward = barButton("▶");
+        btnForward.setContentDescription("Aage");
+        btnForward.setOnClickListener(v -> { if (webView.canGoForward()) webView.goForward(); });
+        LinearLayout.LayoutParams fp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        fp.leftMargin = dp(4);
+        bar.addView(btnForward, fp);
+
+        btnReload = barButton("↻");
+        btnReload.setContentDescription("Reload / Stop");
+        btnReload.setOnClickListener(v -> {
+            if (pageLoading) webView.stopLoading();
+            else webView.reload();
+        });
+        LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rp.leftMargin = dp(4);
+        bar.addView(btnReload, rp);
+
+        addressBox = new EditText(this);
+        addressBox.setHint("URL ya search likho…");
+        addressBox.setSingleLine(true);
+        addressBox.setTextSize(13);
+        addressBox.setTextColor(0xFF212121);
+        addressBox.setHintTextColor(0xFF9E9E9E);
+        addressBox.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_VARIATION_URI);
+        addressBox.setImeOptions(EditorInfo.IME_ACTION_GO);
+        GradientDrawable ag = new GradientDrawable();
+        ag.setColor(0xFFFFFFFF);
+        ag.setCornerRadius(dp(16));
+        ag.setStroke(dp(1), 0xFFBDBDBD);
+        addressBox.setBackground(ag);
+        addressBox.setPadding(dp(12), dp(7), dp(12), dp(7));
+        addressBox.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_GO
+                    || (event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER
+                        && event.getAction() == KeyEvent.ACTION_DOWN)) {
+                goToAddress();
+                return true;
+            }
+            return false;
+        });
+        addressBox.setOnFocusChangeListener((v, hasFocus) -> {
+            if (hasFocus) addressBox.selectAll();
+            else updateBrowserBar(webView == null ? null : webView.getUrl());
+        });
+        LinearLayout.LayoutParams ap = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        ap.leftMargin = dp(6);
+        bar.addView(addressBox, ap);
+
+        Button go = barButton("Go");
+        go.setOnClickListener(v -> goToAddress());
+        LinearLayout.LayoutParams gp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        gp.leftMargin = dp(4);
+        bar.addView(go, gp);
+        return bar;
+    }
+
+    /** Address box ka text: URL lagta hai to wahi kholo, warna
+     *  Google search. Scheme na ho to https:// jod do. */
+    private void goToAddress() {
+        if (addressBox == null) return;
+        String text = addressBox.getText().toString().trim();
+        if (text.isEmpty()) return;
+        String lower = text.toLowerCase(Locale.ROOT);
+        String url;
+        if (lower.startsWith("http://") || lower.startsWith("https://")
+                || lower.startsWith("file://") || lower.startsWith("about:")) {
+            url = text;
+        } else if (!text.contains(" ") && text.contains(".")
+                && !text.startsWith(".") && !text.endsWith(".")) {
+            url = "https://" + text;
+        } else {
+            url = "https://www.google.com/search?q=" + Uri.encode(text);
+        }
+        hideError();
+        webView.loadUrl(url);
+        addressBox.clearFocus();
+        try {
+            InputMethodManager imm = (InputMethodManager)
+                    getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null) imm.hideSoftInputFromWindow(addressBox.getWindowToken(), 0);
+        } catch (Exception ignored) { }
+    }
+
+    private void updateReloadButton() {
+        if (btnReload != null) btnReload.setText(pageLoading ? "✖" : "↻");
+    }
+
+    /** Bar ki haalat tazaa: back/forward chalu-band, reload/stop,
+     *  aur address box me current URL (jab user type na kar raha ho). */
+    private void updateBrowserBar(String url) {
+        if (btnBack != null) {
+            boolean can = webView != null && webView.canGoBack();
+            btnBack.setEnabled(can);
+            btnBack.setAlpha(can ? 1f : 0.35f);
+        }
+        if (btnForward != null) {
+            boolean can = webView != null && webView.canGoForward();
+            btnForward.setEnabled(can);
+            btnForward.setAlpha(can ? 1f : 0.35f);
+        }
+        updateReloadButton();
+        if (addressBox != null && !addressBox.hasFocus() && url != null
+                && !url.startsWith("about:")) {
+            addressBox.setText(url);
+        }
+    }
+
+    /** Page load fail ho to dead-end ki jagah saaf error + Retry. */
+    private void showError(String url, String detail) {
+        pageLoading = false;
+        updateBrowserBar(url);
+        lastFailedUrl = url;
+        if (errorOverlay == null) {
+            LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+            col.setGravity(Gravity.CENTER);
+            col.setPadding(dp(28), dp(28), dp(28), dp(28));
+            col.setBackgroundColor(0xFFFAFAFA);
+            TextView icon = new TextView(this);
+            icon.setText("⚠️");
+            icon.setTextSize(40);
+            icon.setGravity(Gravity.CENTER);
+            col.addView(icon);
+            TextView title = new TextView(this);
+            title.setText("Page load nahi hua");
+            title.setTextSize(18);
+            title.setTextColor(0xFF212121);
+            title.setTypeface(null, android.graphics.Typeface.BOLD);
+            title.setGravity(Gravity.CENTER);
+            col.addView(title, lpWrap(10));
+            errorText = new TextView(this);
+            errorText.setTextSize(13);
+            errorText.setTextColor(0xFF616161);
+            errorText.setGravity(Gravity.CENTER);
+            col.addView(errorText, lpWrap(8));
+            Button retry = new Button(this);
+            retry.setText("↻ Phir koshish karo (Retry)");
+            retry.setAllCaps(false);
+            retry.setOnClickListener(v -> {
+                hideError();
+                if (lastFailedUrl != null && !lastFailedUrl.isEmpty()) {
+                    webView.loadUrl(lastFailedUrl);
+                } else {
+                    webView.reload();
+                }
+            });
+            col.addView(retry, lpWrap(16));
+            errorOverlay = col;
+            webFrame.addView(errorOverlay, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+        if (errorText != null) {
+            errorText.setText((url == null ? "" : url)
+                    + (detail == null || detail.isEmpty() ? ""
+                            : "\n\nWajah: " + detail)
+                    + "\n\nInternet check karke Retry dabao, ya upar "
+                    + "address bar me doosra URL likho.");
+        }
+        errorOverlay.setVisibility(View.VISIBLE);
+        errorOverlay.bringToFront();
+    }
+
+    private void hideError() {
+        if (errorOverlay != null) errorOverlay.setVisibility(View.GONE);
+    }
+
+    // ---------------- v6.2: downloads (http/https/blob/data)
+
+    /** Download shuru karo — type ke hisaab se sahi rasta:
+     *  http/https = DownloadManager (cookie/UA ke saath),
+     *  blob: = page se hi file padhkar save, data: = seedha decode.
+     *  Baaki schemes Android ko; kuch na bane to saaf error toast. */
+    private void startDownload(String url, String userAgent,
+                               String contentDisposition, String mimeType) {
+        if (url == null || url.isEmpty()) {
+            Toast.makeText(this, "❌ Download ka link khaali hai", Toast.LENGTH_LONG).show();
+            return;
+        }
+        String lower = url.toLowerCase(Locale.ROOT);
+        String fileName = safeFileName(
+                URLUtil.guessFileName(url, contentDisposition, mimeType), mimeType);
+        try {
+            if (lower.startsWith("http://") || lower.startsWith("https://")) {
+                DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
+                if (mimeType != null && !mimeType.isEmpty()) req.setMimeType(mimeType);
+                if (userAgent != null) req.addRequestHeader("User-Agent", userAgent);
+                String cookie = CookieManager.getInstance().getCookie(url);
+                if (cookie != null) req.addRequestHeader("Cookie", cookie);
+                String referer = webView == null ? null : webView.getUrl();
+                if (referer != null && referer.startsWith("http")) {
+                    req.addRequestHeader("Referer", referer);
+                }
+                req.setTitle(fileName);
+                req.setDescription("SP WEB OS se download");
+                req.setNotificationVisibility(
+                        DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                req.setDestinationInExternalPublicDir(
+                        Environment.DIRECTORY_DOWNLOADS, fileName);
+                req.setAllowedOverMetered(true);
+                req.setAllowedOverRoaming(true);
+                DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+                if (dm == null) throw new Exception("DownloadManager nahi mila");
+                dm.enqueue(req);
+                Toast.makeText(this, "⬇️ Download shuru: " + fileName
+                        + " (Downloads folder me milega)", Toast.LENGTH_LONG).show();
+            } else if (lower.startsWith("blob:")) {
+                downloadBlob(url, fileName, mimeType);
+            } else if (lower.startsWith("data:")) {
+                downloadDataUrl(url, fileName, mimeType);
+            } else {
+                // ftp:/magnet:/market: jaisi schemes — Android ke
+                // kisi app ko de do; koi na mile to saaf error.
+                try {
+                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+                } catch (Exception e) {
+                    Toast.makeText(this,
+                            "❌ Is type ka download yahan nahi ho sakta: "
+                                    + url.substring(0, Math.min(60, url.length())),
+                            Toast.LENGTH_LONG).show();
+                }
+            }
+        } catch (Exception e) {
+            Toast.makeText(this, "❌ Download nahi ho paya: " + e.getMessage(),
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** blob: URL sirf page ke andar zinda hota hai — page se hi
+     *  fetch karke base64 me bridge ko bhejo, wahan file banti hai. */
+    private void downloadBlob(String url, String fileName, String mimeType) {
+        Toast.makeText(this, "⬇️ Download taiyaar ho raha hai: " + fileName,
+                Toast.LENGTH_SHORT).show();
+        String js = "(function(){try{"
+                + "fetch(" + JSONObject.quote(url) + ").then(function(r){return r.blob();})"
+                + ".then(function(b){var fr=new FileReader();"
+                + "fr.onload=function(){var s=String(fr.result);"
+                + "var i=s.indexOf(',');"
+                + "SpWebOS.saveDownload(" + JSONObject.quote(fileName) + ","
+                + "b.type||" + JSONObject.quote(mimeType == null ? "" : mimeType) + ","
+                + "i>=0?s.substring(i+1):'');};"
+                + "fr.readAsDataURL(b);})"
+                + ".catch(function(e){SpWebOS.toast('❌ Download nahi ho paya: '+e);});"
+                + "}catch(e){SpWebOS.toast('❌ Download nahi ho paya: '+e);}})();";
+        webView.evaluateJavascript(js, null);
+    }
+
+    /** data: URL ko seedha decode karke Downloads me save karo. */
+    private void downloadDataUrl(String url, String fileName, String mimeType) {
+        try {
+            int comma = url.indexOf(',');
+            if (comma < 0) throw new Exception("data link kharab hai");
+            String meta = url.substring(5, comma).toLowerCase(Locale.ROOT);
+            String data = url.substring(comma + 1);
+            String mime = mimeType;
+            if (mime == null || mime.isEmpty()) {
+                mime = meta.split(";")[0];
+                if (mime.isEmpty()) mime = "application/octet-stream";
+            }
+            byte[] bytes;
+            if (meta.contains(";base64")) {
+                bytes = android.util.Base64.decode(data, android.util.Base64.DEFAULT);
+            } else {
+                bytes = URLDecoder.decode(data, "UTF-8")
+                        .getBytes(StandardCharsets.UTF_8);
+            }
+            saveBytesToDownloads(fileName, mime, bytes);
+        } catch (Exception e) {
+            Toast.makeText(this, "❌ Download nahi ho paya: " + e.getMessage(),
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** Bytes ko Downloads folder me likho (API 29+ MediaStore,
+     *  purane Android par public Downloads folder). */
+    private void saveBytesToDownloads(String fileName, String mimeType, byte[] bytes)
+            throws Exception {
+        String name = safeFileName(fileName, mimeType);
+        String mime = (mimeType == null || mimeType.isEmpty())
+                ? "application/octet-stream" : mimeType;
+        if (Build.VERSION.SDK_INT >= 29) {
+            ContentValues cv = new ContentValues();
+            cv.put(MediaStore.Downloads.DISPLAY_NAME, name);
+            cv.put(MediaStore.Downloads.MIME_TYPE, mime);
+            cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+            cv.put(MediaStore.Downloads.IS_PENDING, 1);
+            Uri uri = getContentResolver().insert(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+            if (uri == null) throw new Exception("Downloads me jagah nahi bani");
+            try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+                if (out == null) throw new Exception("file khul nahi payi");
+                out.write(bytes);
+            }
+            cv.clear();
+            cv.put(MediaStore.Downloads.IS_PENDING, 0);
+            getContentResolver().update(uri, cv, null, null);
+        } else {
+            File dir = Environment.getExternalStoragePublicDirectory(
+                    Environment.DIRECTORY_DOWNLOADS);
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+            File out = new File(dir, name);
+            int n = 1;
+            while (out.exists()) {
+                int dot = name.lastIndexOf('.');
+                String alt = dot > 0
+                        ? name.substring(0, dot) + " (" + n + ")" + name.substring(dot)
+                        : name + " (" + n + ")";
+                out = new File(dir, alt);
+                n++;
+            }
+            try (OutputStream os = new FileOutputStream(out)) {
+                os.write(bytes);
+            }
+        }
+        Toast.makeText(this, "✅ Download ho gaya: " + name
+                + " (Downloads folder me hai)", Toast.LENGTH_LONG).show();
+    }
+
+    /** File naam ki safai: khatarnak akshar hatao, extension na ho
+     *  to mime se jodo, khaali ho to "download" rakho. */
+    private static String safeFileName(String name, String mimeType) {
+        String n = name == null ? "" : name.trim();
+        n = n.replaceAll("[\\\\/:*?\"<>|]", "_");
+        if (n.isEmpty() || n.equals(".") || n.equals("..")) n = "download";
+        if (!n.contains(".") && mimeType != null) {
+            String ext = android.webkit.MimeTypeMap.getSingleton()
+                    .getExtensionFromMimeType(mimeType);
+            if (ext != null && !ext.isEmpty()) n = n + "." + ext;
+        }
+        if (n.length() > 120) n = n.substring(0, 120);
+        return n;
+    }
+
+    // ---------------- v6.2: night mode (asli dark, bina refresh)
+
+    /** Night mode turant lagu/band — page refresh NAHI hota.
+     *  Android 10+ par WebView ka apna force-dark/algorithmic
+     *  darkening (tasveerein sahi rehti hain); purane Android par
+     *  CSS filter wala rasta. Dono haal me toggle live hai. */
+    private void applyNightMode() {
+        try {
+            WebSettings s = webView.getSettings();
+            if (Build.VERSION.SDK_INT >= 33) {
+                s.setAlgorithmicDarkeningAllowed(pNight);
+            }
+            if (Build.VERSION.SDK_INT >= 29) {
+                s.setForceDark(pNight
+                        ? WebSettings.FORCE_DARK_ON
+                        : WebSettings.FORCE_DARK_OFF);
+            }
+            // CSS wala rasta sirf tab jab force-dark uplabdh nahi —
+            // warna dono milkar rang bigaad dete hain.
+            if (Build.VERSION.SDK_INT < 29) {
+                applyNightCss(webView, pNight);
+            } else if (!pNight) {
+                applyNightCss(webView, false); // purana CSS saaf karo
+            }
+            webView.setBackgroundColor(pNight ? 0xFF121212 : 0xFFFFFFFF);
+        } catch (Exception ignored) { }
+    }
+
+    /** CSS night mode: poora page invert + hue ghumao (rang sahi
+     *  rehte hain), tasveerein/video/canvas dobara invert hokar
+     *  seedhe. Band karne par style + filter dono hat-te hain —
+     *  bina reload ke. */
+    private void applyNightCss(WebView view, boolean on) {
+        try {
+            if (on) {
+                view.evaluateJavascript(
+                        "(function(){try{"
+                        + "if(!document.getElementById('sp-night')){"
+                        + "var st=document.createElement('style');st.id='sp-night';"
+                        + "st.textContent='html{background:#111 !important;}"
+                        + "img,video,canvas,picture,iframe{filter:invert(1) hue-rotate(180deg) !important;}';"
+                        + "(document.head||document.documentElement).appendChild(st);}"
+                        + "document.documentElement.style.filter='invert(1) hue-rotate(180deg)';"
+                        + "document.documentElement.style.background='#111';"
+                        + "}catch(e){}})();", null);
+            } else {
+                view.evaluateJavascript(
+                        "(function(){try{"
+                        + "var st=document.getElementById('sp-night');"
+                        + "if(st)st.remove();"
+                        + "document.documentElement.style.filter='';"
+                        + "document.documentElement.style.background='';"
+                        + "}catch(e){}})();", null);
+            }
+        } catch (Exception ignored) { }
+    }
 
     // ---------------- Features: gestures + secret history (v5.2, v5.3 me flag-gated)
 
@@ -431,24 +1015,29 @@ public class MainActivity extends Activity {
         });
     }
 
-    /** Top-right kone me ek lagbhag adrishya chhota sa dot "•" (8sp) —
-     *  v6.0 me yahi secret CONTROL PANEL ka darwaza hai (history bhi
-     *  usi ke andar hai). Glyph chhota hai, lekin aas-paas padding
-     *  dekar touch area aaramdayak rakha gaya hai. */
-    private void addSecretDot() {
-        TextView dot = new TextView(this);
-        dot.setText("•");
-        dot.setTextSize(8);
-        dot.setTextColor(0x55000000);
-        dot.setContentDescription(null);
-        int pad = dp(15);
-        dot.setPadding(pad, pad, pad, pad);
+    /** Top-right kone me bada sa ⭐ star (v6.2) — purane chhote
+     *  "•" dot ki jagah. Yahi secret CONTROL PANEL ka darwaza hai
+     *  (history bhi usi ke andar hai). Star saaf dikhta hai aur
+     *  aas-paas padding se tap karna bhi aasan hai. */
+    private void addSecretStar() {
+        TextView star = new TextView(this);
+        star.setText("⭐");
+        star.setTextSize(22);
+        star.setContentDescription("Control Panel");
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        bg.setColor(0x66000000);
+        star.setBackground(bg);
+        int pad = dp(7);
+        star.setPadding(pad, pad, pad, pad);
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP | Gravity.END);
-        dot.setOnClickListener(v -> showPanel());
-        rootLayout.addView(dot, lp);
+        lp.topMargin = dp(6);
+        lp.rightMargin = dp(6);
+        star.setOnClickListener(v -> showPanel());
+        webFrame.addView(star, lp);
     }
 
     /** Ek page-visit history me note karta hai — v6.1 se HAR page:
@@ -505,7 +1094,7 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) { }
     }
 
-    // ---------------- v6.0: secret control panel (• dot)
+    // ---------------- secret control panel (⭐ star)
 
     private static final String DESKTOP_UA =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -520,9 +1109,9 @@ public class MainActivity extends Activity {
         return p;
     }
 
-    /** Dot dabane par khulne wala full-screen control panel: upar
-     *  chhote toggle buttons ki grid, neeche History / Scripts /
-     *  Script-jodo / App Lock views. v6.1: SAB buttons SAB apps me
+    /** ⭐ star dabane par khulne wala full-screen control panel: upar
+     *  chhote toggle buttons ki grid, neeche History / App Lock
+     *  views. v6.1: SAB buttons SAB apps me
      *  (HTML + URL dono) sakriya hain — available/unavailable
      *  (dimmed) wala system poori tarah hata diya gaya hai. */
     private void showPanel() {
@@ -632,7 +1221,7 @@ public class MainActivity extends Activity {
         b.setAlpha(1f);
     }
 
-    /** History/Scripts/Add/Lock — ye "view badalne" wale buttons
+    /** History/Lock — ye "view badalne" wale buttons
      *  hain: chuna hua = pink bhara, baaki halke neele. */
     private void stylePanelTabBtn(Button b, boolean selected) {
         GradientDrawable g = new GradientDrawable();
@@ -664,7 +1253,7 @@ public class MainActivity extends Activity {
         bNight.setOnClickListener(v -> {
             pNight = !pNight;
             savePanelState();
-            panelReloadNeeded = true; // night page dobara load par hi saaf lagu/band hota hai
+            applyNightMode(); // turant, bina page refresh kiye
             refreshPanelButtons();
         });
         btns.add(bNight);
@@ -734,26 +1323,28 @@ public class MainActivity extends Activity {
         });
         btns.add(bDesk);
 
+        Button bBar = panelButton("🌐 Browser Bar" + (pBar ? " • ON" : ""));
+        stylePanelToggle(bBar, pBar);
+        bBar.setOnClickListener(v -> {
+            pBar = !pBar;
+            savePanelState();
+            if (browserBar != null) {
+                browserBar.setVisibility(pBar ? View.VISIBLE : View.GONE);
+            }
+            refreshPanelButtons();
+        });
+        btns.add(bBar);
+
         Button tHist = panelButton("🤫 History");
         stylePanelTabBtn(tHist, panelTab == 0);
         tHist.setOnClickListener(v -> showPanelTab(0));
         btns.add(tHist);
 
-        Button tScripts = panelButton("📜 Scripts");
-        stylePanelTabBtn(tScripts, panelTab == 1);
-        tScripts.setOnClickListener(v -> showPanelTab(1));
-        btns.add(tScripts);
-
-        Button tAdd = panelButton("💾 Script जोड़ो");
-        stylePanelTabBtn(tAdd, panelTab == 2);
-        tAdd.setOnClickListener(v -> showPanelTab(2));
-        btns.add(tAdd);
-
-        // v6.1: 11va button — 🔒 App Lock. Haalat label me dikhti
-        // hai; dabane par content area me lock ka form khulta hai.
+        // 🔒 App Lock. Haalat label me dikhti hai; dabane par
+        // content area me lock ka form khulta hai.
         Button tLock = panelButton("🔒 App Lock" + (pLock ? " • ON" : ""));
-        stylePanelTabBtn(tLock, panelTab == 3);
-        tLock.setOnClickListener(v -> { lockFormMode = 0; showPanelTab(3); });
+        stylePanelTabBtn(tLock, panelTab == 1);
+        tLock.setOnClickListener(v -> { lockFormMode = 0; showPanelTab(1); });
         btns.add(tLock);
 
         // 3-3 ke rows (wrap-grid ka seedha tareeka)
@@ -782,8 +1373,6 @@ public class MainActivity extends Activity {
         panelContent.removeAllViews();
         View child;
         if (tab == 0) child = buildPanelHistoryView();
-        else if (tab == 1) child = buildPanelScriptsView();
-        else if (tab == 2) child = buildPanelAddView();
         else child = buildPanelLockView();
         panelContent.addView(child, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -843,204 +1432,7 @@ public class MainActivity extends Activity {
         return col;
     }
 
-    /** Panel ki Scripts view: 12 presets + user ke save kiye scripts,
-     *  har ek ke saath ON/OFF toggle (kitne bhi ek saath ON). */
-    private View buildPanelScriptsView() {
-        ScrollView scroll = new ScrollView(this);
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(dp(10), dp(8), dp(10), dp(12));
-        scroll.addView(col);
-
-        TextView hint = new TextView(this);
-        hint.setText("Ek saath kitne bhi scripts ON kar sakte ho. Badlav panel "
-                + "band hote hi lagu hoga (page ek baar refresh hoga).");
-        hint.setTextSize(12);
-        hint.setTextColor(0xFF757575);
-        col.addView(hint);
-
-        JSONArray presets = loadPresets();
-        for (int i = 0; i < presets.length(); i++) {
-            JSONObject p = presets.optJSONObject(i);
-            if (p != null) {
-                // DHYAAN (v6.1, Fix 2): optString("power") key na ho
-                // to "" (khaali string) deta hai, null NAHI — isiliye
-                // has() se pakka null banao; warna scriptRow har
-                // preset ko hi power script samajh baithta tha.
-                String pw = p.has("power") ? p.optString("power") : null;
-                col.addView(scriptRow(p.optString("id"), p.optString("title"),
-                        p.optString("desc"), pw, false), lpWrap(8));
-            }
-        }
-        if (pUserScripts.length() > 0) {
-            TextView uh = new TextView(this);
-            uh.setText("💾 Mere scripts");
-            uh.setTextSize(14);
-            uh.setTextColor(0xFF212121);
-            uh.setTypeface(null, android.graphics.Typeface.BOLD);
-            col.addView(uh, lpWrap(14));
-            for (int i = 0; i < pUserScripts.length(); i++) {
-                JSONObject u = pUserScripts.optJSONObject(i);
-                if (u != null) {
-                    col.addView(scriptRow(u.optString("id"), u.optString("title"),
-                            "Mera banaya hua script", null, true), lpWrap(8));
-                }
-            }
-        }
-        return scroll;
-    }
-
-    private GradientDrawable panelCardBg() {
-        GradientDrawable g = new GradientDrawable();
-        g.setColor(0xFFFFFFFF);
-        g.setCornerRadius(dp(10));
-        g.setStroke(dp(1), 0xFFE0E0E0);
-        return g;
-    }
-
-    /** Scripts view ki ek row. Power scripts (bgPlay/pip) ka toggle
-     *  asal native flag badalta hai — koi alag script-flag nahi banta. */
-    private View scriptRow(final String id, String title, String desc,
-                           String power, final boolean isUser) {
-        // v6.1 FIX 2 ki jad yahin hai: v6.0 me caller
-        // p.optString("power") bhejta tha — bina "power" key wale
-        // preset ke liye woh "" (khaali string) hota hai, null NAHI.
-        // Neeche ki jaanch `power != null` isliye HAR preset row par
-        // sach ho jati thi, aur ("bgPlay".equals(power) jhooth hone
-        // par) else-arm EK HI shared flag pPip ko dikhati/palatti
-        // thi — saari preset scripts ek saath ON/OFF hoti nazar
-        // aati theen, aur pApplied ko preset rows kabhi chhooti hi
-        // nahi theen (koi preset asal me lagta hi nahi tha). Ab
-        // khaali power ko yahan bhi null mana jata hai, aur caller
-        // bhi has() se null hi bhejta hai — har script ka toggle
-        // bilkul alag: preset/user id pApplied me, power scripts
-        // (bg-play/pip-mode) apne native flags (pBg/pPip) me.
-        final String pw = (power == null || power.isEmpty()) ? null : power;
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setBackground(panelCardBg());
-        row.setPadding(dp(10), dp(8), dp(8), dp(8));
-
-        LinearLayout texts = new LinearLayout(this);
-        texts.setOrientation(LinearLayout.VERTICAL);
-        TextView t = new TextView(this);
-        t.setText(title);
-        t.setTextSize(13.5f);
-        t.setTextColor(0xFF212121);
-        t.setTypeface(null, android.graphics.Typeface.BOLD);
-        texts.addView(t);
-        TextView d = new TextView(this);
-        d.setText(desc == null ? "" : desc);
-        d.setTextSize(11.5f);
-        d.setTextColor(0xFF757575);
-        texts.addView(d);
-        row.addView(texts, new LinearLayout.LayoutParams(0,
-                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-
-        final boolean on = pw != null
-                ? ("bgPlay".equals(pw) ? pBg : pPip)
-                : pApplied.contains(id);
-        Button tog = panelButton(on ? "⏻ ON" : "⏻ OFF");
-        stylePanelToggle(tog, on);
-        tog.setOnClickListener(v -> {
-            if (pw != null) {
-                if ("bgPlay".equals(pw)) { pBg = !pBg; updateBgService(); }
-                else { pPip = !pPip; }
-                savePanelState();
-            } else {
-                if (pApplied.contains(id)) pApplied.remove(id);
-                else pApplied.add(id);
-                savePanelState();
-                panelReloadNeeded = true;
-            }
-            showPanelTab(1);
-        });
-        row.addView(tog);
-
-        if (isUser) {
-            Button del = panelButton("🗑");
-            stylePanelToggle(del, false);
-            LinearLayout.LayoutParams dp2 = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT);
-            dp2.leftMargin = dp(6);
-            del.setOnClickListener(v -> {
-                removeUserScript(id);
-                panelReloadNeeded = true;
-                showPanelTab(1);
-            });
-            row.addView(del, dp2);
-        }
-        return row;
-    }
-
-    /** Panel ki "Script jodo" view: title + JS + CSS → is app ke
-     *  apne sp_panel store me save. */
-    private View buildPanelAddView() {
-        ScrollView scroll = new ScrollView(this);
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(dp(12), dp(10), dp(12), dp(12));
-        scroll.addView(col);
-
-        final EditText titleIn = panelField("Script ka naam — jaise 'Mera YouTube Fix'");
-        titleIn.setSingleLine(true);
-        col.addView(titleIn, lpWrap(2));
-        final EditText jsIn = panelField("JavaScript code (optional)");
-        jsIn.setMinLines(5);
-        jsIn.setGravity(Gravity.TOP);
-        col.addView(jsIn, lpWrap(8));
-        final EditText cssIn = panelField("CSS code (optional)");
-        cssIn.setMinLines(4);
-        cssIn.setGravity(Gravity.TOP);
-        col.addView(cssIn, lpWrap(8));
-
-        Button save = new Button(this);
-        save.setText("💾 Save करो");
-        save.setAllCaps(false);
-        save.setOnClickListener(v -> {
-            String title = titleIn.getText().toString().trim();
-            String js = jsIn.getText().toString().trim();
-            String css = cssIn.getText().toString().trim();
-            if (title.isEmpty()) {
-                Toast.makeText(this, "Pehle script ka naam likho",
-                        Toast.LENGTH_SHORT).show();
-                return;
-            }
-            if (js.isEmpty() && css.isEmpty()) {
-                Toast.makeText(this, "JS ya CSS — kam se kam ek code to likho",
-                        Toast.LENGTH_SHORT).show();
-                return;
-            }
-            try {
-                JSONObject u = new JSONObject();
-                u.put("id", "user-" + System.currentTimeMillis());
-                u.put("title", title);
-                u.put("js", js);
-                u.put("css", css);
-                pUserScripts.put(u);
-                savePanelState();
-                Toast.makeText(this, "💾 Script save ho gaya: " + title,
-                        Toast.LENGTH_SHORT).show();
-                showPanelTab(1);
-            } catch (Exception e) {
-                Toast.makeText(this, "Save nahi hua: " + e.getMessage(),
-                        Toast.LENGTH_LONG).show();
-            }
-        });
-        col.addView(save, lpWrap(10));
-
-        TextView note = new TextView(this);
-        note.setText("Save hua script '📜 Scripts' list me milega — wahan se ON "
-                + "karke chalao. Ye script sirf ISI app me rehta hai.");
-        note.setTextSize(12);
-        note.setTextColor(0xFF757575);
-        col.addView(note, lpWrap(8));
-        return scroll;
-    }
-
-    private EditText panelField(String hint) {
+                    private EditText panelField(String hint) {
         EditText e = new EditText(this);
         e.setHint(hint);
         e.setTextSize(13);
@@ -1144,8 +1536,8 @@ public class MainActivity extends Activity {
     /** Builder ke likhe assets/config.json ko padhta hai.
      *  File na mile ya kharab ho to defaults rehte hain: type html —
      *  bilkul purane Default template jaisa. v6 me config sirf
-     *  type/url, inject.js ka switch (customCode), panel ke seed
-     *  defaults (panelDefaults) aur default-ON scripts deta hai.
+     *  type/url aur panel ke seed defaults (panelDefaults) deta
+     *  hai.
      *  v5.3 ke flat feature keys bhi padhe jate hain — seed ke liye,
      *  aur sirf tab jab config me sach me maujood hon. */
     private void loadConfig() {
@@ -1155,7 +1547,6 @@ public class MainActivity extends Activity {
             JSONObject cfg = new JSONObject(text);
             cfgType = cfg.optString("type", "html");
             cfgUrl = cfg.optString("url", "").trim();
-            featCustomCode = cfg.optBoolean("customCode", false);
             cfgSeedHasFull = cfg.has("fullscreen");
             cfgSeedFull = cfg.optBoolean("fullscreen", false);
             cfgSeedHasAd = cfg.has("adBlock");
@@ -1167,19 +1558,17 @@ public class MainActivity extends Activity {
             cfgSeedHasNight = cfg.has("darkPage");
             cfgSeedNight = cfg.optBoolean("darkPage", false);
             cfgPanelDefaults = cfg.optJSONObject("panelDefaults");
-            cfgDefaultScripts = cfg.optJSONArray("defaultScripts");
         } catch (Exception ignored) { }
     }
 
-    // ---------------- v6.0: panel state (SharedPreferences "sp_panel")
+    // ---------------- panel state (SharedPreferences "sp_panel")
 
     /** Pehli baar chalne par panel ki haalat config se seed hoti hai.
      *  Order: (1) samaan defaults — DONO type me adBlock/gestures/
      *  history ON, baaki OFF (v6.1); (2) v5.3 flat keys, agar config me
      *  maujood hain to woh jeette hain (v5.3-bane apps ka vyavhaar
      *  bilkul waisa hi rehta hai); (3) v6 ka panelDefaults object;
-     *  (4) defaultScripts — power wale (bg-play/pip-mode) flags ban
-     *  jate hain, baaki applied set me jate hain. */
+     *  Browser bar URL apps me default ON, HTML apps me OFF. */
     private void seedPanelIfNeeded() {
         SharedPreferences sp = getSharedPreferences(PANEL_PREFS, MODE_PRIVATE);
         if (sp.getBoolean("inited", false)) return;
@@ -1190,7 +1579,7 @@ public class MainActivity extends Activity {
         if (cfgSeedHasAd) ad = cfgSeedAd;
         if (cfgSeedHasGest) gest = cfgSeedGest;
         if (cfgSeedHasHist) hist = cfgSeedHist;
-        Set<String> applied = new LinkedHashSet<>();
+        boolean bar = "url".equals(cfgType);
         if (cfgPanelDefaults != null) {
             night = cfgPanelDefaults.optBoolean("nightMode", night);
             full = cfgPanelDefaults.optBoolean("fullScreen", full);
@@ -1200,14 +1589,7 @@ public class MainActivity extends Activity {
             gest = cfgPanelDefaults.optBoolean("gestures", gest);
             hist = cfgPanelDefaults.optBoolean("historyRec", hist);
             desk = cfgPanelDefaults.optBoolean("desktopMode", desk);
-        }
-        if (cfgDefaultScripts != null) {
-            for (int i = 0; i < cfgDefaultScripts.length(); i++) {
-                String id = cfgDefaultScripts.optString(i);
-                if ("bg-play".equals(id)) bg = true;
-                else if ("pip-mode".equals(id)) pip = true;
-                else if (!id.isEmpty()) applied.add(id);
-            }
+            bar = cfgPanelDefaults.optBoolean("browserBar", bar);
         }
         try {
             sp.edit()
@@ -1220,10 +1602,9 @@ public class MainActivity extends Activity {
                     .putBoolean("gest", gest)
                     .putBoolean("hist", hist)
                     .putBoolean("desk", desk)
+                    .putBoolean("bar", bar)
                     .putBoolean("lock", false)
                     .putString("pin_hash", "")
-                    .putString("applied", new JSONArray(new ArrayList<>(applied)).toString())
-                    .putString("user_scripts", "[]")
                     .apply();
         } catch (Exception ignored) { }
     }
@@ -1238,25 +1619,18 @@ public class MainActivity extends Activity {
         pGest = sp.getBoolean("gest", false);
         pHist = sp.getBoolean("hist", false);
         pDesk = sp.getBoolean("desk", false);
+        pBar = sp.getBoolean("bar", "url".equals(cfgType));
+        // v6.2: scripts hamesha ke liye hat gaye — purani saved
+        // script haalat bhi saaf kar do.
+        if (sp.contains("applied") || sp.contains("user_scripts")) {
+            sp.edit().remove("applied").remove("user_scripts").apply();
+        }
         // v6.1 App Lock: purane apps me ye keys maujood hi nahi
         // hongi — defaults (OFF / khaali hash) se woh bilkul pehle
         // ki tarah chalte hain.
         pLock = sp.getBoolean("lock", false);
         pPinHash = sp.getString("pin_hash", "");
         if (pPinHash == null) pPinHash = "";
-        pApplied.clear();
-        try {
-            JSONArray arr = new JSONArray(sp.getString("applied", "[]"));
-            for (int i = 0; i < arr.length(); i++) {
-                String id = arr.optString(i);
-                if (!id.isEmpty()) pApplied.add(id);
-            }
-        } catch (Exception ignored) { }
-        try {
-            pUserScripts = new JSONArray(sp.getString("user_scripts", "[]"));
-        } catch (Exception e) {
-            pUserScripts = new JSONArray();
-        }
     }
 
     /** Panel me koi bhi badlav — turant save. */
@@ -1271,29 +1645,14 @@ public class MainActivity extends Activity {
                     .putBoolean("gest", pGest)
                     .putBoolean("hist", pHist)
                     .putBoolean("desk", pDesk)
+                    .putBoolean("bar", pBar)
                     .putBoolean("lock", pLock)
                     .putString("pin_hash", pPinHash == null ? "" : pPinHash)
-                    .putString("applied",
-                            new JSONArray(new ArrayList<>(pApplied)).toString())
-                    .putString("user_scripts", pUserScripts.toString())
                     .apply();
         } catch (Exception ignored) { }
     }
 
-    private void removeUserScript(String id) {
-        try {
-            JSONArray out = new JSONArray();
-            for (int i = 0; i < pUserScripts.length(); i++) {
-                JSONObject u = pUserScripts.optJSONObject(i);
-                if (u != null && !id.equals(u.optString("id"))) out.put(u);
-            }
-            pUserScripts = out;
-            pApplied.remove(id);
-            savePanelState();
-        } catch (Exception ignored) { }
-    }
-
-    // ---------------- v6.1: App Lock (app level, panel se control)
+    // ---------------- App Lock (app level, panel se control)
 
     /** PIN: sirf digits, 4–6 ank. */
     private static boolean validPin(String pin) {
@@ -1333,7 +1692,7 @@ public class MainActivity extends Activity {
         return e;
     }
 
-    /** Panel ki App Lock view (tab 3): PIN banana / lock on-off /
+    /** Panel ki App Lock view (tab 1): PIN banana / lock on-off /
      *  PIN badalna — sab native views me, aur band/chalu/badlav
      *  current-PIN ki jaanch ke baad hi. lockFormMode: 0 = mukhya
      *  form, 2 = PIN badlo (current PIN sahi padne ke baad). PIN
@@ -1395,7 +1754,7 @@ public class MainActivity extends Activity {
                 lockFormMode = 0;
                 savePanelState();
                 refreshPanelButtons();
-                showPanelTab(3);
+                showPanelTab(1);
                 Toast.makeText(this, mode == 2
                         ? "🔑 PIN badal gaya — Lock ON hai"
                         : "🔒 App Lock ON ho gaya", Toast.LENGTH_SHORT).show();
@@ -1407,7 +1766,7 @@ public class MainActivity extends Activity {
                 cancel.setAllCaps(false);
                 cancel.setOnClickListener(v -> {
                     lockFormMode = 0;
-                    showPanelTab(3);
+                    showPanelTab(1);
                 });
                 col.addView(cancel, lpWrap(8));
             }
@@ -1428,7 +1787,7 @@ public class MainActivity extends Activity {
             pLock = !pLock;
             savePanelState();
             refreshPanelButtons();
-            showPanelTab(3);
+            showPanelTab(1);
             Toast.makeText(this, pLock ? "🔒 App Lock ON" : "🔓 App Lock OFF ho gaya",
                     Toast.LENGTH_SHORT).show();
         });
@@ -1443,7 +1802,7 @@ public class MainActivity extends Activity {
                 return;
             }
             lockFormMode = 2;
-            showPanelTab(3);
+            showPanelTab(1);
         });
         col.addView(change, lpWrap(8));
         return scroll;
@@ -1669,123 +2028,9 @@ public class MainActivity extends Activity {
                 new ByteArrayInputStream(new byte[0]));
     }
 
-    // ---------------- Feature: page dark mode + custom code (v5.3)
+    // ---------------- Feature: night mode (v6.2)
 
-    /** Page Dark Mode: poore page ko invert karke dark bana deta hai;
-     *  tasveerein/video/canvas dobara invert hokar seedhe rehte hain.
-     *  Har page par sirf EK baar (window flag guard). */
-    private void injectDarkMode(WebView view) {
-        try {
-            view.evaluateJavascript(
-                    "(function(){try{"
-                    + "if(window.__spDarkApplied)return;"
-                    + "window.__spDarkApplied=1;"
-                    + "var st=document.createElement('style');"
-                    + "st.textContent='img,video,canvas,[style*=\"background-image\"]"
-                    + "{filter:invert(1) hue-rotate(180deg) !important;}';"
-                    + "(document.head||document.documentElement).appendChild(st);"
-                    + "document.documentElement.style.filter='invert(1) hue-rotate(180deg)';"
-                    + "}catch(e){}})();", null);
-        } catch (Exception ignored) { }
-    }
-
-    /** Custom JS/CSS: builder ke rakhe assets/inject.js (user ka JS +
-     *  CSS wrapper) ko har page load ke baad chalata hai. */
-    private void injectCustomCode(WebView view) {
-        try {
-            if (injectJsCache == null) {
-                String t = readAssetText("inject.js");
-                injectJsCache = t == null ? "" : t;
-            }
-            if (!injectJsCache.isEmpty()) view.evaluateJavascript(injectJsCache, null);
-        } catch (Exception ignored) { }
-    }
-
-    // ---------------- v6.0: script engine (presets + user scripts)
-
-    /** assets/scripts.json ke preset scripts (ek baar parse, cache). */
-    private JSONArray loadPresets() {
-        if (presetsCache != null) return presetsCache;
-        presetsCache = new JSONArray();
-        try {
-            String text = readAssetText("scripts.json");
-            if (text != null) {
-                JSONArray arr = new JSONObject(text).optJSONArray("scripts");
-                if (arr != null) presetsCache = arr;
-            }
-        } catch (Exception ignored) { }
-        return presetsCache;
-    }
-
-    private JSONObject findPreset(String id) {
-        JSONArray arr = loadPresets();
-        for (int i = 0; i < arr.length(); i++) {
-            JSONObject p = arr.optJSONObject(i);
-            if (p != null && id.equals(p.optString("id"))) return p;
-        }
-        return null;
-    }
-
-    private JSONObject findUserScript(String id) {
-        for (int i = 0; i < pUserScripts.length(); i++) {
-            JSONObject u = pUserScripts.optJSONObject(i);
-            if (u != null && id.equals(u.optString("id"))) return u;
-        }
-        return null;
-    }
-
-    /** Har page load ke baad (inject.js ke baad): ON hue scripts ka
-     *  JS chalata hai aur CSS lagata hai — presets scripts.json ke
-     *  order me, phir user scripts. Power scripts (bgPlay/pip) yahan
-     *  nahi chalte; unka kaam native flags karte hain. Har script
-     *  apne try/catch me band hai — ek kharab script baakiyon ko
-     *  nahi rok sakti. */
-    private void injectAppliedScripts(WebView view) {
-        if (pApplied.isEmpty()) return;
-        try {
-            List<String> ordered = new ArrayList<>();
-            JSONArray presets = loadPresets();
-            for (int i = 0; i < presets.length(); i++) {
-                JSONObject p = presets.optJSONObject(i);
-                if (p != null && pApplied.contains(p.optString("id"))) {
-                    ordered.add(p.optString("id"));
-                }
-            }
-            for (String id : pApplied) {
-                if (!ordered.contains(id)) ordered.add(id);
-            }
-            for (String id : ordered) {
-                JSONObject sc = findPreset(id);
-                if (sc == null) sc = findUserScript(id);
-                if (sc == null || sc.has("power")) continue;
-                String css = sc.optString("css", "");
-                if (!css.isEmpty()) {
-                    view.evaluateJavascript(cssWrapperJs(id, css), null);
-                }
-                String js = sc.optString("js", "");
-                if (!js.isEmpty()) {
-                    view.evaluateJavascript(
-                            "(function(){try{\n" + js + "\n}catch(e){}})();", null);
-                }
-            }
-        } catch (Exception ignored) { }
-    }
-
-    /** CSS ko <style> lagane wala JS — builder ke buildInjectJs wala
-     *  hi wrapper, bas ek id guard ke saath (page me dobara na lage). */
-    private static String cssWrapperJs(String id, String css) {
-        String esc = css.replace("\\", "\\\\").replace("'", "\\'")
-                .replace("\r", "").replace("\n", "\\n");
-        return "(function(){try{"
-                + "if(document.getElementById('sp-style-" + id + "'))return;"
-                + "var st=document.createElement('style');"
-                + "st.id='sp-style-" + id + "';"
-                + "st.textContent='" + esc + "';"
-                + "(document.head||document.documentElement).appendChild(st);"
-                + "}catch(e){}})();";
-    }
-
-    /** Fullscreen template: system bars chhupakar immersive mode. */
+                                /** Fullscreen template: system bars chhupakar immersive mode. */
     private void applyImmersive() {
         getWindow().getDecorView().setSystemUiVisibility(
                 View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
@@ -1834,6 +2079,29 @@ public class MainActivity extends Activity {
                 else startService(svc);
             } else {
                 stopService(svc);
+            }
+        }
+
+        /** blob: download ka doosra hissa — page se aaya base64
+         *  Downloads folder me file ban jata hai. */
+        @JavascriptInterface
+        public void saveDownload(String fileName, String mimeType, String base64) {
+            try {
+                byte[] bytes = android.util.Base64.decode(
+                        base64 == null ? "" : base64, android.util.Base64.DEFAULT);
+                runOnUiThread(() -> {
+                    try {
+                        saveBytesToDownloads(fileName, mimeType, bytes);
+                    } catch (Exception e) {
+                        Toast.makeText(MainActivity.this,
+                                "❌ Download save nahi hua: " + e.getMessage(),
+                                Toast.LENGTH_LONG).show();
+                    }
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> Toast.makeText(MainActivity.this,
+                        "❌ Download nahi ho paya: " + e.getMessage(),
+                        Toast.LENGTH_LONG).show());
             }
         }
 
@@ -1960,7 +2228,9 @@ public class MainActivity extends Activity {
         if (lockOverlay != null) {
             return; // v6.1: Lock screen par Back kaam nahi karta
         }
-        if (panelOverlay != null) {
+        if (errorOverlay != null && errorOverlay.getVisibility() == View.VISIBLE) {
+            hideError();
+        } else if (panelOverlay != null) {
             closePanel();
         } else if (customView != null) {
             exitFullscreen();

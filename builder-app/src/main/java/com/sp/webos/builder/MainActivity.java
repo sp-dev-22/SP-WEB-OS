@@ -36,7 +36,6 @@ import android.webkit.JavascriptInterface;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.widget.Button;
-import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -58,16 +57,12 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.HashMap;
-import java.util.HashSet;
-import java.util.LinkedHashSet;
-import java.util.Set;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
@@ -101,17 +96,9 @@ public class MainActivity extends Activity {
     private static final String PREF_AUTO_SAVE_HTML = "auto_save_html";
     private static final String PREF_AUTO_SAVE_APK = "auto_save_apk";
     private static final String PREF_AUTO_SAVE_ICON = "auto_save_icon";
-    // v6.1: PREF_AUTO_SAVE_SCRIPTS hata diya — builder ab scripts
-    // save hi nahi karta (scripts sirf generated apps ke panel me).
     // Type (v5.3 se): choice prefs me yaad rehti hai aur har build me
     // assets/config.json bankar generated app me jaati hai.
     private static final String PREF_APP_TYPE = "app_type";
-    // Library selection (HTML apps ke liye, build-time) — prefs me.
-    // v6.1: PREF_SEL_SCRIPTS / PREF_MANUAL_JS / PREF_MANUAL_CSS hata
-    // diye — builder me script chunav/save ab hai hi nahi.
-    private static final String PREF_LIB_THREE = "lib_three";
-    private static final String PREF_LIB_CHART = "lib_chart";
-    private static final String PREF_LIB_KATEX = "lib_katex";
 
     private boolean darkMode;
     private int DARK_TEXT = 0xFF212121;   // mukhya text
@@ -158,12 +145,6 @@ public class MainActivity extends Activity {
     private EditText urlBox;
     private Button[] typeBtns;
     private String appType = "html";
-    // Home: libraries chips (purane feature checkboxes hata diye
-    // gaye — features ab app ke panel me hain).
-    private LinearLayout libRow;
-    private TextView libNote;
-    private Button[] libBtns;
-    private boolean[] libSel = new boolean[3];
     // Full-screen overlay pages (features list) — Icon Maker wale
     // contentFrame pattern par hi.
     private View overlayPage;
@@ -185,7 +166,7 @@ public class MainActivity extends Activity {
     private View iconMakerPage;
     private WebView iconMakerWebView;
 
-    // Tabs (v6.1: Scripts tab hata diya — wapas 4 tabs)
+    // Tabs: Home / HTMLs / APKs / Settings
     private static final int TAB_HOME = 0;
     private static final int TAB_HTML = 1;
     private static final int TAB_APK = 2;
@@ -297,6 +278,12 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         loadTheme();
         applyWindowTheme();
+        // v6.2: libraries/scripts hamesha ke liye hat gaye — unki
+        // purani saved pasand bhi saaf kar do.
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                .remove("lib_three").remove("lib_chart").remove("lib_katex")
+                .remove("auto_save_scripts").remove("sel_scripts")
+                .remove("manual_js").remove("manual_css").apply();
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -503,59 +490,20 @@ public class MainActivity extends Activity {
         urlBox.setVisibility(View.GONE);
         root.addView(urlBox, lp(8));
 
-        // ---- v6.0: Libraries (build-time chunav; HTML apps ke liye
-        // hi — ye akeli cheez hai jo APK ka size sach me badhati hai).
-        root.addView(heading("📚 Libraries", 15), lp(12));
-        libRow = new LinearLayout(this);
-        libRow.setOrientation(LinearLayout.HORIZONTAL);
-        final String[] libLabels = {"🎮 Three.js", "📊 Chart.js", "∑ KaTeX"};
-        libBtns = new Button[3];
-        SharedPreferences lprefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-        libSel[0] = lprefs.getBoolean(PREF_LIB_THREE, false);
-        libSel[1] = lprefs.getBoolean(PREF_LIB_CHART, false);
-        libSel[2] = lprefs.getBoolean(PREF_LIB_KATEX, false);
-        for (int i = 0; i < 3; i++) {
-            final int li = i;
-            Button b = new Button(this);
-            b.setText(libLabels[i]);
-            styleSmall(b);
-            b.setTextSize(12);
-            b.setOnClickListener(v -> {
-                libSel[li] = !libSel[li];
-                String key = li == 0 ? PREF_LIB_THREE
-                        : li == 1 ? PREF_LIB_CHART : PREF_LIB_KATEX;
-                getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
-                        .putBoolean(key, libSel[li]).apply();
-                refreshLibUi();
-            });
-            LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(
-                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-            if (i > 0) bp.leftMargin = dp(6);
-            libRow.addView(b, bp);
-            libBtns[i] = b;
-        }
-        root.addView(libRow, lp(6));
-        libNote = new TextView(this);
-        libNote.setTextSize(12);
-        libNote.setTextColor(GREY_TEXT);
-        root.addView(libNote, lp(4));
-
-        // ---- v6.1: Builder ke kaam sirf teen hain — APK banana,
-        // chuni hui libraries dalna, aur naam/title/file-naam se
-        // package id set karna. Features aur saare 12 preset scripts
+        // ---- Builder ke kaam sirf do hain — APK banana aur
+        // naam/title/file-naam se package id set karna. Features
         // HAR generated app ke andar pehle se hote hain aur app ke
-        // • panel se LIVE on/off hote hain — builder me script
-        // chunav/save ka koi kaam nahi bacha.
-        root.addView(bodyText("🌟 Features aur saare 12 preset scripts "
-                + "har banaye hue app ke andar pehle se hote hain — app "
-                + "ke top-right '•' dot wale Control Panel se LIVE "
-                + "on/off hote hain. Builder me kuch chunne ki zaroorat "
+        // ⭐ star wale Control Panel se LIVE on/off hote hain.
+        root.addView(bodyText("🌟 Features har banaye hue app ke "
+                + "andar pehle se hote hain — app ke top-right '⭐' "
+                + "star wale Control Panel se LIVE on/off hote hain. "
+                + "Browser bar (back/forward/reload/address) bhi "
+                + "andar hi hai. Builder me kuch chunne ki zaroorat "
                 + "nahi hai."), lp(10));
 
         String savedType = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                 .getString(PREF_APP_TYPE, "html");
         selectType("url".equals(savedType) ? "url" : "html");
-        refreshLibUi();
 
         Button iconBtn = new Button(this);
         iconBtn.setText("🎨 App Icon Banao");
@@ -651,10 +599,10 @@ public class MainActivity extends Activity {
                 + "taaki kai apps ek saath phone par reh saken. Naam khaali ho to HTML ke "
                 + "<title> ya file ke naam se apne aap ban jata hai. Phir App Type "
                 + "(📄 HTML / 🌐 URL) chuno. Features ab yahan tick nahi hote — "
-                + "woh bane hue app ke andar • Control Panel se LIVE badalte "
-                + "hain. Chaho to 📚 Libraries (sirf HTML) chun lo.\n"
+                + "woh bane hue app ke andar ⭐ Control Panel se LIVE badalte "
+                + "hain.\n"
                 + "3.  Chaho to '🎨 App Icon Banao' se apna icon design karo — background "
-                + "colour aur pattern tum khud chunte ho; purana bana icon 'Saved "
+                + "colour, pattern aur icon par text tum khud chunte ho; purana bana icon 'Saved "
                 + "Icons' se bhi chun sakte ho.\n"
                 + "4.  '🚀 APK Banao' dabao. APK taiyaar hoga aur Auto Save toggles ke "
                 + "hisaab se Downloads me save hoga.\n"
@@ -765,23 +713,23 @@ public class MainActivity extends Activity {
                 + "install karo. Bas, app taiyaar!");
         helpQa(col, "Q2. Apna icon kaise lagayein?",
                 "'🎨 App Icon Banao' dabao → poori screen par icon page "
-                + "khulega → background rang aur pattern chuno (13 patterns "
-                + "hain) → '✅ यह icon इस्तेमाल करो' dabao → '⬅ वापस' dabakar "
+                + "khulega → background rang, pattern (13 patterns hain) "
+                + "aur chaaho to icon par text bhi likho → '✅ यह icon इस्तेमाल करो' dabao → '⬅ वापस' dabakar "
                 + "Home par aao → phir APK banao. Wahi design launcher par "
                 + "icon banega. Purana bana hua icon lagana ho to icon page "
                 + "ke neeche '🖼️ Saved Icons से चुनो' dabao.");
         helpQa(col, "Q3. App Type kya hai? Features ab kahan gaye?",
                 "Do Type hain: 📄 HTML App (single-file HTML se app) aur 🌐 URL "
-                + "App (website ke URL se app). v6.0 se FEATURES builder me "
+                + "App (website ke URL se app). FEATURES builder me "
                 + "tick NAHI hote — Night Mode, Full Screen, Ad Block, "
-                + "Gestures, BG Play, PiP, Desktop Mode, History — ye sab "
-                + "har generated app ke ANDAR chhupe hue chhote '•' dot "
-                + "(top-right kone) ko dabane par khulne wale Control Panel "
-                + "se LIVE on/off hote hain, aur app ki apni memory me save "
-                + "rehte hain. Builder ab sirf teen kaam karta hai: HTML "
-                + "ya URL se APK banana, chuni hui 📚 Libraries APK me "
-                + "dalna, aur app ke naam / HTML title / file naam ke "
-                + "aadhar par Package ID set karna.");
+                + "Gestures, BG Play, PiP, Desktop Mode, Browser Bar, "
+                + "History — ye sab har generated app ke ANDAR "
+                + "top-right kone wale bade '⭐' star ko dabane par "
+                + "khulne wale Control Panel se LIVE on/off hote hain, "
+                + "aur app ki apni memory me save rehte hain. Builder "
+                + "sirf do kaam karta hai: HTML ya URL se APK banana, "
+                + "aur app ke naam / HTML title / file naam ke aadhar "
+                + "par Package ID set karna.");
         helpQa(col, "Q4. Files kahan save hoti hain? App ke andar kuch kyun nahi?",
                 "v5.1 ki policy: builder app apne andar kuch save NAHI karta. Har "
                 + "app ki files Downloads/SP WEB OS/<AppName>/ folder me milti "
@@ -813,18 +761,7 @@ public class MainActivity extends Activity {
         helpQa(col, "Q10. Dark mode kaise on karoon?",
                 "⚙️ Settings tab → '🌙 Dark Mode' switch ON karo. Poora app dark "
                 + "theme me badal jayega, pink rang waisa hi rahega.");
-        helpQa(col, "Q11. 🧩 Extensions (Custom JS/CSS) kya hai?",
-                "Sach ye hai: asli browser extensions (Chrome wale) WebView "
-                + "apps ke andar NAHI chal sakte — ye Android ki seema hai. "
-                + "Uske do built-in badle hain: (1) 📜 Preset Scripts — 12 "
-                + "taiyaar scripts (YouTube Ad Skip, Reader Mode, Speed "
-                + "Control…) jo har app ke andar • panel se on/off hote "
-                + "hain; (2) ✍️ Apna code — app ke • panel ki '💾 Script "
-                + "jodo' view me apna JS/CSS script banakar save karo; "
-                + "woh usi app me har page load ke baad chalega (jab ON "
-                + "ho). Code naa aata ho to AI ko likhne ko kaho aur "
-                + "wahan paste kar do.");
-        helpQa(col, "Q12. 🚫 Ad Block kaise kaam karta hai?",
+        helpQa(col, "Q11. 🚫 Ad Block kaise kaam karta hai?",
                 "Kisi bhi app (HTML ya URL) me panel ka Ad Block ON ho to "
                 + "networks (jaise DoubleClick, PopAds, Taboola, Adsterra…) "
                 + "ki requests rok di jati hain — page saaf, halka aur tez "
@@ -833,30 +770,19 @@ public class MainActivity extends Activity {
                 + "nahi roki jati, isliye player atakta nahi. Kabhi koi site "
                 + "ajeeb behave kare to usi app ke panel se Ad Block OFF "
                 + "kar do — dobara APK banane ki zaroorat nahi.");
-        helpQa(col, "Q13. 📚 Libraries (Three.js / Chart.js / KaTeX) ka istemaal kaise karoon?",
-                "📄 HTML App chuno aur Home ke '📚 Libraries' row se library "
-                + "tick karo — woh file APK ke andar jud jayegi. HTML me bas "
-                + "relative path se jodo: Three.js ke liye "
-                + "<script src=\"three.min.js\"></script>, Chart.js ke liye "
-                + "<script src=\"chart.min.js\"></script>, KaTeX ke liye "
-                + "<link rel=\"stylesheet\" href=\"lib/katex/katex.min.css\"> "
-                + "aur <script src=\"lib/katex/katex.min.js\"></script>. Phir "
-                + "poora code chalega — bina kuch download kiye, offline bhi. "
-                + "Dhyaan do: libraries hi APK ka size badhati hain (Three.js "
-                + "~654 KB, Chart.js ~201 KB, KaTeX ~546 KB) — jo zaroori ho "
-                + "wahi chuno. URL apps me libraries nahi judti.");
-
-        helpQa(col, "Q14. 📜 Scripts kahan se manage hote hain?",
-                "Scripts ab SIRF generated app ke andar se manage hote "
-                + "hain — builder me script chunav/save ka koi kaam nahi "
-                + "hai. Har generated app ke andar 12 preset scripts "
-                + "pehle se hote hain; app ke • panel ki '📜 Scripts' "
-                + "list se har script ALAG se on/off hota hai (sab ek "
-                + "saath nahi!) aur haalat app ki memory me save rehti "
-                + "hai. Apna naya script panel ki '💾 Script जोड़ो' se "
-                + "banta hai — woh sirf usi app me rehta hai.");
-        helpQa(col, "Q15. 🔒 App Lock kya hai?",
-                "Har generated app ke • panel me '🔒 App Lock' button "
+        helpQa(col, "Q12. 🌐 Browser Bar aur downloads kaise chalte hain?",
+                "Har generated app me upar browser bar hai — ◀ peeche, "
+                + "▶ aage, ↻ reload (load hote samay ✖ stop), aur "
+                + "address/search box jisme URL ya search shabd likhkar "
+                + "Go dabao. URL apps me bar pehle se dikhti hai; HTML "
+                + "apps me ⭐ panel ke '🌐 Browser Bar' toggle se chalu "
+                + "karo. Downloads bhi browser jaise hain: http/https, "
+                + "blob aur data — teeno type ki files Downloads folder "
+                + "me save hoti hain, aur na ho paye to wajah saaf "
+                + "dikhti hai. Page load fail ho to Retry wala error "
+                + "page aata hai, band gali nahi.");
+        helpQa(col, "Q13. 🔒 App Lock kya hai?",
+                "Har generated app ke ⭐ panel me '🔒 App Lock' button "
                 + "hai. ON karne par 4–6 ankon ka PIN banana padta hai "
                 + "(PIN sirf hash bankar save hota hai, asli PIN kabhi "
                 + "nahi). Lock ON ho to app khulne par, aur background "
@@ -874,8 +800,8 @@ public class MainActivity extends Activity {
                 + "💡 Ek hi naam = update. Purani app par naya version chadh jata "
                 + "hai, data nahi udta.\n"
                 + "💡 Icon me saaf pattern aur tez rang sabse achha dikhta hai — purana design 'Saved Icons' se dobara bhi lag sakta hai.\n"
-                + "💡 Game/3D ke liye HTML App me 📚 Libraries se Three.js "
-                + "chuno — alag se download karne ki zaroorat nahi.\n"
+                + "💡 Icon par app ka chhota naam ya pehla akshar likhne se "
+                + "launcher par pehchan aasan ho jati hai.\n"
                 + "💡 Badi HTML file ho to code paste ki jagah 'HTML File Chuno' "
                 + "istemaal karo — zyada reliable hai.\n"
                 + "💡 APK share karne se pehle ek baar khud install karke test "
@@ -1677,57 +1603,10 @@ public class MainActivity extends Activity {
         if (urlBox != null) {
             urlBox.setVisibility(url ? View.VISIBLE : View.GONE);
         }
-        refreshLibUi();
     }
 
-    // ---------------------------------------------------- v6.0: libraries
 
-    /** Library chips ki haalat: chuni hui = pink bhari; URL type par
-     *  poori row dhundli + band (libraries sirf HTML apps ke liye —
-     *  brief ki dimmed-availability policy builder me bhi waisi hi). */
-    private void refreshLibUi() {
-        boolean url = "url".equals(appType);
-        if (libBtns != null) {
-            String[] sizes = {"~654 KB", "~201 KB", "~546 KB"};
-            String[] names = {"🎮 Three.js", "📊 Chart.js", "∑ KaTeX"};
-            for (int i = 0; i < libBtns.length; i++) {
-                boolean sel = libSel[i];
-                libBtns[i].setText(names[i] + (sel ? " ✓" : "") + "\n" + sizes[i]);
-                libBtns[i].setBackground(roundedBg(sel ? PINK : CARD_BG, 10, sel ? 0 : BORDER));
-                libBtns[i].setTextColor(sel ? 0xFFFFFFFF : DARK_TEXT);
-                libBtns[i].setTypeface(null, sel ? Typeface.BOLD : Typeface.NORMAL);
-                libBtns[i].setEnabled(!url);
-            }
-        }
-        if (libRow != null) libRow.setAlpha(url ? 0.4f : 1f);
-        if (libNote != null) {
-            libNote.setText(url
-                    ? "Libraries सिर्फ़ HTML apps के लिए — URL app me ye band (dim) rehti hain."
-                    : "Chuni hui libraries APK ke andar jud jayengi — size utna hi badhega.");
-        }
-    }
-
-    // -------------------------------------- v6.0: preset scripts (assets)
-
-    private JSONArray presetsCacheB;
-
-    /** Builder ke apne assets/scripts.json (template wali hi file —
-     *  byte-identical) se preset list. */
-    private JSONArray loadPresets() {
-        if (presetsCacheB != null) return presetsCacheB;
-        presetsCacheB = new JSONArray();
-        try {
-            byte[] b = readAssetBytes("scripts.json");
-            if (b != null) {
-                JSONArray arr = new JSONObject(new String(b, StandardCharsets.UTF_8))
-                        .optJSONArray("scripts");
-                if (arr != null) presetsCacheB = arr;
-            }
-        } catch (Exception ignored) { }
-        return presetsCacheB;
-    }
-
-    // --------------------------- v6.0: full-screen overlay pages (generic)
+            // --------------------------- v6.0: full-screen overlay pages (generic)
 
     /** contentFrame par ek full-screen scrollable page kholta hai
      *  (v5.3.1 Icon Maker pattern, aam banaya hua). Header me title +
@@ -1786,88 +1665,57 @@ public class MainActivity extends Activity {
         }
     }
 
-    private static String worksOnLabel(String w) {
-        if ("youtube".equals(w)) return "YouTube par";
-        if ("sites".equals(w)) return "websites par";
-        return "sab jagah";
-    }
-
-    // --------------------------------- v6.0: All Features List page
+    // --------------------------------- All Features List page
 
     /** Settings ka "📋 All Features List" — poori sachchai ek page
-     *  par: builder ke teen kaam, libraries (asli sizes ke saath),
-     *  generated app ke panel ki poori soochi (sab kuch har app me),
-     *  preset scripts, native bridge, aur imaandaar seemayein. */
+     *  par: builder ke do kaam, generated app ka browser bar aur
+     *  ⭐ panel, native bridge, aur imaandaar seemayein. */
     private void openFeaturesList() {
         LinearLayout col = openPage("📋 All Features List", null);
 
-        col.addView(heading("1) 🛠️ Builder क्या करता है — सिर्फ़ 3 काम", 16), lp(4));
+        col.addView(heading("1) 🛠️ Builder क्या करता है — सिर्फ़ 2 काम", 16), lp(4));
         col.addView(bodyText(
                 "1) HTML ya URL se APK banana — single-file HTML ya kisi "
                 + "website ke URL se, phone par hi (koi PC/server nahi)\n"
-                + "2) चुनी हुई 📚 Libraries APK me dalna (neeche dekho)\n"
-                + "3) Package ID set karna — app ke naam, HTML ke <title> "
+                + "2) Package ID set karna — app ke naam, HTML ke <title> "
                 + "ya file ke naam ke aadhar par\n"
                 + "Saath wali suvidhayein: 🎨 Icon Maker (apna design kiya "
-                + "icon, 13 patterns + Saved Icons picker), 📄 HTMLs / "
-                + "📦 APKs tabs (files Downloads/SP WEB OS/ me), 🌙 Dark "
-                + "Mode, ❓ Help Center, Auto Save toggles (HTMLs / APKs "
-                + "/ Icons).\n"
-                + "Features aur scripts builder me NAHI chune jate — woh "
-                + "sab har generated app ke andar pehle se hote hain "
-                + "(neeche section 3)."));
+                + "icon — rang, 13 patterns, icon par text + Saved Icons "
+                + "picker), 📄 HTMLs / 📦 APKs tabs (files Downloads/SP "
+                + "WEB OS/ me), 🌙 Dark Mode, ❓ Help Center, Auto Save "
+                + "toggles (HTMLs / APKs / Icons).\n"
+                + "Features builder me NAHI chune jate — woh sab har "
+                + "generated app ke andar pehle se hote hain (neeche "
+                + "section 2)."));
 
-        col.addView(heading("2) 📚 Libraries — बनते समय चुनने वाली एकमात्र चीज़", 16), lp(16));
+        col.addView(heading("2) 📱 हर generated app के अंदर — browser bar + ⭐ panel", 16), lp(16));
         col.addView(bodyText(
-                "• App Type: 📄 HTML (apni file) ya 🌐 URL (koi website)\n"
-                + "• 📚 Libraries — SIRF HTML apps ke liye, aur sirf yahi "
-                + "cheez APK ka size sach me badhati hai:\n"
-                + "    🎮 Three.js (three.min.js) — ~654 KB — HTML me: "
-                + "<script src=\"three.min.js\"></script>\n"
-                + "    📊 Chart.js (chart.min.js) — ~201 KB — HTML me: "
-                + "<script src=\"chart.min.js\"></script>\n"
-                + "    ∑ KaTeX (lib/katex/) — ~546 KB — HTML me: "
-                + "<link rel=\"stylesheet\" href=\"lib/katex/katex.min.css\"> "
-                + "+ <script src=\"lib/katex/katex.min.js\"></script>\n"
-                + "Iske alawa build ke samay kuch nahi chuna jata — "
-                + "features/scripts sab app ke andar panel se badalte "
-                + "hain."));
-
-        col.addView(heading("3) 📱 हर generated app के अंदर — secret • panel", 16), lp(16));
-        col.addView(bodyText(
-                "App ke top-right kone me chhupa chhota sa '•' dot dabane "
-                + "par Control Panel khulta hai. SAB kuch HAR app me hai "
+                "Upar browser bar: ◀ peeche, ▶ aage, ↻ reload / ✖ stop, "
+                + "address/search box (URL ya search shabd + Go) aur "
+                + "loading progress. URL apps me bar pehle se dikhti "
+                + "hai, HTML apps me panel se chalu hoti hai.\n"
+                + "App ke top-right kone me bada sa '⭐' star dabane par "
+                + "Control Panel khulta hai. SAB kuch HAR app me hai "
                 + "(HTML ho ya URL) aur LIVE badalta hai, app ki apni "
                 + "memory me save rehta hai:\n"
-                + "🌙 Night Mode (page ulta-rang/dark)\n"
+                + "🌙 Night Mode (asli dark, bina page refresh)\n"
                 + "⛶ Full Screen\n"
                 + "📺 Background Play\n"
                 + "🖼️ PiP Mode\n"
                 + "🚫 Ad Block\n"
                 + "👆 Swipe Gestures\n"
                 + "🖥️ Desktop Mode\n"
+                + "🌐 Browser Bar on/off\n"
                 + "🤫 Browse History\n"
-                + "📜 Scripts (12 presets + apne) — har script alag se on/off\n"
-                + "💾 Script जोड़ो (app ke andar naya script)\n"
-                + "🔒 App Lock (naya!) — 4–6 ankon ke PIN se app lock; "
-                + "app khulne par aur background se wapas aane par (10 "
+                + "🔒 App Lock — 4–6 ankon ke PIN se app lock; app "
+                + "khulne par aur background se wapas aane par (10 "
                 + "second ki grace ke baad) PIN mangta hai. PIN sirf "
-                + "hash bankar save hota hai."));
+                + "hash bankar save hota hai.\n"
+                + "Downloads browser jaise: http/https, blob aur data "
+                + "files Downloads folder me save hoti hain. Page load "
+                + "fail ho to Retry wala error page aata hai."));
 
-        col.addView(heading("4) 📜 Preset scripts (12) — हर app में पहले से", 16), lp(16));
-        col.addView(bodyText("Ye 12 scripts har generated app ke andar "
-                + "pehle se hote hain. App ke • panel ki '📜 Scripts' "
-                + "list se har script ALAG se on/off hota hai aur haalat "
-                + "app ki memory me save rehti hai:"), lp(4));
-        JSONArray presets = loadPresets();
-        for (int i = 0; i < presets.length(); i++) {
-            JSONObject p = presets.optJSONObject(i);
-            if (p == null) continue;
-            col.addView(bodyText("• " + p.optString("title") + " — "
-                    + p.optString("desc") + " (" + worksOnLabel(p.optString("worksOn")) + ")"), lp(2));
-        }
-
-        col.addView(heading("5) 🔌 Generated app की native शक्तियाँ (SpWebOS bridge)", 16), lp(16));
+        col.addView(heading("3) 🔌 Generated app की native शक्तियाँ (SpWebOS bridge)", 16), lp(16));
         col.addView(bodyText(
                 "• SpWebOS.notify(title, body) — turant notification\n"
                 + "• SpWebOS.scheduleNotify(seconds, title, body) — app "
@@ -1876,7 +1724,7 @@ public class MainActivity extends Activity {
                 + "zinda rakhne wala service\n"
                 + "• SpWebOS.toast(text) — chhota sa message"));
 
-        col.addView(heading("6) ⚠️ सीमाएँ — ईमानदारी से", 16), lp(16));
+        col.addView(heading("4) ⚠️ सीमाएँ — ईमानदारी से", 16), lp(16));
         col.addView(bodyText(
                 "• 📺 Background Play best-effort hai: WebView pause nahi "
                 + "hota + keep-alive service chalta hai, lekin OS/OEM "
@@ -1885,15 +1733,11 @@ public class MainActivity extends Activity {
                 + "• 🖼️ PiP tabhi khulta hai jab video HTML5 fullscreen "
                 + "me chal raha ho (Home dabane par); har site PiP allow "
                 + "nahi karti.\n"
-                + "• ⬇️ Video Download script sirf DIRECT file wale "
-                + "video par kaam karta hai. YouTube jaise streaming "
-                + "(blob/DASH) video download nahi ho sakte — script "
-                + "wahan saaf bata deta hai.\n"
+                + "• ⬇️ Streaming (blob/DASH) video, jaise YouTube, seedha "
+                + "download nahi hote — sirf asal file wale download "
+                + "chalte hain.\n"
                 + "• 🧩 Asli browser extensions (Chrome wale) WebView me "
-                + "NAHI chal sakte. Uska badla: Custom JS/CSS + ye preset "
-                + "scripts.\n"
-                + "• 📚 Libraries ke alawa scripts/features bahut chhote "
-                + "hain — saare mila kar bhi app ~5 MB ke andar rehta hai.\n"
+                + "NAHI chal sakte — ye Android ki seema hai.\n"
                 + "• 🔒 App Lock ka PIN bhool jao to use todne ka koi "
                 + "tareeka NAHI hai (PIN sirf hash bankar save hota hai) "
                 + "— app uninstall karke dobara banana padega."));
@@ -2665,36 +2509,18 @@ public class MainActivity extends Activity {
             return;
         }
 
-        // ---- v6.1: builder ke teen kaamon me se dusre ka input
-        // yahan padha jata hai — chuni hui libraries (URL par
-        // force-none); teesra (package id) upar effectiveName() se
-        // ho gaya. Scripts aur features yahan NAHI padhe jate: woh
-        // har generated app ke andar pehle se hote hain aur panel se
-        // LIVE badalte hain.
-        final boolean libThree = !isUrl && libSel[0];
-        final boolean libChart = !isUrl && libSel[1];
-        final boolean libKatex = !isUrl && libSel[2];
-        List<String> on = new ArrayList<>();
-        if (libThree) on.add("Three.js");
-        if (libChart) on.add("Chart.js");
-        if (libKatex) on.add("KaTeX");
-        final String featSummary = on.isEmpty() ? "koi library nahi" : joinStrings(on);
-
         setStatus("APK ban raha hai... ⏳");
         installBtn.setEnabled(false);
         new Thread(() -> {
             try {
                 Map<String, byte[]> swaps = new HashMap<>();
 
-                // config.json (v6.1) — HAR build me jaata hai, aur ab
-                // isme SIRF type (+ URL type par url) hai. Features,
-                // scripts aur App Lock har generated app ke andar
-                // panel se LIVE badalte hain — template apne samaan
-                // defaults (Ad Block / Gestures / History ON, baaki
-                // OFF, koi script pehle se applied nahi) khud seed
-                // karta hai. (Template purane v5.3/v6.0 config keys bhi
-                // samajhta hai, isliye purane bane apps sahi chalte
-                // hain.)
+                // config.json — HAR build me jaata hai, isme SIRF
+                // type (+ URL type par url) hai. Features aur App
+                // Lock har generated app ke andar ⭐ panel se LIVE
+                // badalte hain — template apne samaan defaults (Ad
+                // Block / Gestures / History ON, browser bar URL
+                // apps me ON, baaki OFF) khud seed karta hai.
                 JSONObject cfg = new JSONObject();
                 cfg.put("type", isUrl ? "url" : "html");
                 if (isUrl) cfg.put("url", urlText);
@@ -2706,54 +2532,6 @@ public class MainActivity extends Activity {
                 // hai — ye sirf placeholder/safety hai).
                 swaps.put("assets/index.html", isUrl ? redirectHtml(urlText) : html);
 
-                // Libraries (v6.0): chuni hui library files builder ke
-                // apne assets se seedha generated app ke andar — sirf
-                // chune par hi (yahi APK ka size badhati hain).
-                if (libThree) {
-                    byte[] three = readAssetBytes("three.min.js");
-                    if (three == null || three.length < 100000) {
-                        setStatus("❌ Three.js library (three.min.js) is build me nahi mili.\n"
-                                + "SP WEB OS ka latest version install karke phir try karo.");
-                        return;
-                    }
-                    swaps.put("assets/three.min.js", three);
-                }
-                if (libChart) {
-                    byte[] chart = readAssetBytes("chart.min.js");
-                    if (chart == null || chart.length < 50000) {
-                        setStatus("❌ Chart.js library (chart.min.js) is build me nahi mili.\n"
-                                + "SP WEB OS ka latest version install karke phir try karo.");
-                        return;
-                    }
-                    swaps.put("assets/chart.min.js", chart);
-                }
-                if (libKatex) {
-                    // KaTeX best-effort library hai: builder build me
-                    // asset na bana ho to build nahi rokta — sirf
-                    // chetaavni ke saath aage badhta hai.
-                    String[] katexFiles = null;
-                    try { katexFiles = getAssets().list("lib/katex"); }
-                    catch (Exception ignored) { }
-                    boolean katexOk = false;
-                    if (katexFiles != null) {
-                        for (String fn : katexFiles) {
-                            if ("katex.min.js".equals(fn)) katexOk = true;
-                        }
-                    }
-                    if (!katexOk) {
-                        runOnUiThread(() -> Toast.makeText(this,
-                                "⚠️ KaTeX is build me uplabdh nahi — bina KaTeX ke APK ban raha hai",
-                                Toast.LENGTH_LONG).show());
-                    } else {
-                        List<String> all = new ArrayList<>();
-                        collectAssetPaths("lib/katex", all);
-                        for (String path : all) {
-                            byte[] b = readAssetBytes(path);
-                            if (b != null) swaps.put("assets/" + path, b);
-                        }
-                    }
-                }
-
                 builtApk = ApkMaker.buildApk(this, "template.apk", swaps, label, pkg, iconBytes);
                 builtLabel = label == null ? "Web App" : label;
                 builtPackage = pkg == null ? ApkPatcher.OLD_PACKAGE : pkg;
@@ -2763,8 +2541,7 @@ public class MainActivity extends Activity {
                         isUrl ? redirectHtml(urlText) : html, builtApk, builtLabel);
                 setStatus("✅ APK taiyaar!\nApp: " + builtLabel + " (naam: " + nameSource + ")"
                         + "\nType: " + (isUrl ? "🌐 URL — " + urlText : "📄 HTML")
-                        + "\nLibraries: " + featSummary
-                        + "\n(Features app ke andar • panel se badlenge)"
+                        + "\n(Features app ke andar ⭐ panel se badlenge)"
                         + "\nPackage: " + builtPackage
                         + saved
                         + (iconBytes != null ? "\n🎨 Custom icon lagaya gaya." : "")
@@ -2775,36 +2552,6 @@ public class MainActivity extends Activity {
                         + "\n(Tip: agar naam diya tha, to naam khaali karke ek baar phir try karo — default mode hamesha chalta hai.)");
             }
         }).start();
-    }
-
-    /** Ek asset folder ke andar ki saari files (subfolders samet)
-     *  recursively ikatthi karta hai — KaTeX ke fonts ke liye. */
-    private void collectAssetPaths(String dir, List<String> out) {
-        try {
-            String[] kids = getAssets().list(dir);
-            if (kids == null) return;
-            for (String k : kids) {
-                String p = dir + "/" + k;
-                String[] sub = null;
-                try { sub = getAssets().list(p); } catch (Exception ignored) { }
-                if (sub != null && sub.length > 0) collectAssetPaths(p, out);
-                else out.add(p);
-            }
-        } catch (Exception ignored) { }
-    }
-
-    /** Builder ka koi asset poora padhta hai (three.min.js ke liye);
-     *  na mile to null. */
-    private byte[] readAssetBytes(String name) {
-        try (InputStream in = getAssets().open(name)) {
-            ByteArrayOutputStream baos = new ByteArrayOutputStream();
-            byte[] buf = new byte[16384];
-            int n;
-            while ((n = in.read(buf)) != -1) baos.write(buf, 0, n);
-            return baos.toByteArray();
-        } catch (Exception e) {
-            return null;
-        }
     }
 
     /** URL apps ke liye chhota redirect page — Downloads me

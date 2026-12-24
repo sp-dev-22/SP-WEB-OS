@@ -45,7 +45,6 @@ def decodeLauncherIcons = tasks.register('decodeLauncherIcons') {
 }
 tasks.named('preBuild') { dependsOn(decodeLauncherIcons) }
 
-// v5.3: ek hi template — koi productFlavors nahi. Saare features ab
-// runtime par assets/config.json se chalte hain (builder har generated
-// app me config.json likhta hai). three.min.js bhi template me nahi
-// rehta: 3D feature ON ho to BUILDER use generated APK me jodta hai.
+// Ek hi template — koi productFlavors nahi. Type/URL runtime par
+// assets/config.json se aata hai (builder har generated app me
+// config.json likhta hai); features app ke ⭐ panel se chalte hain.

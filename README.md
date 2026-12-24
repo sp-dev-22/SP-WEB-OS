@@ -81,9 +81,37 @@ Koi source na mile tabhi purana default "Web App" banta hai. Jo naam
 mila, usi se us app ka alag package id bhi banta hai, aur builder ki
 preview line me naam ka source bhi dikhta hai.
 
+## V6.2 — browser bar, ⭐ panel, downloads aur night mode (2026-12-24)
+
+- **Browser basic features:** Har generated app me upar browser bar —
+  ◀ peeche, ▶ aage, ↻ reload / ✖ stop, address/search box (URL ya
+  search shabd + Go) aur loading progress. URL apps me bar pehle se
+  dikhti hai; HTML apps me ⭐ panel ke "🌐 Browser Bar" toggle se
+  chalu hoti hai.
+- **Secret panel ab bade ⭐ star se** khulta hai (purana chhota "•"
+  dot gaya) — top-right kone me, aasani se tap hota hai.
+- **Downloads theek:** http/https (DownloadManager, cookie/UA ke
+  saath), blob: aur data: — teeno type ki files Downloads folder me
+  save hoti hain; na ho paye to wajah saaf dikhti hai.
+- **"Could not load" ilaaj:** cookies (third-party samet), popups/
+  nayi windows, mixed content aur Chrome jaisa user-agent — jo page
+  Chrome me khulta hai woh yahan bhi khulna chahiye. Page phir bhi
+  fail ho to Retry wala error page aata hai. SSL certificate ki
+  dikkat par andha proceed nahi hota — chetaavni ke saath user se
+  poochha jata hai.
+- **Night Mode asli dark:** WebView ka force-dark/algorithmic
+  darkening (purane Android par CSS filter), tasveerein sahi rehti
+  hain, aur toggle par page refresh NAHI hota.
+- **Icon par text:** Icon Maker me ab icon ke upar text bhi likh
+  sakte ho — rang aur size ke saath, lamba text apne aap fit ho
+  jata hai.
+- **Libraries aur Scripts hamesha ke liye hataye gaye:** builder ki
+  library selection (Three.js/Chart.js/KaTeX) aur generated apps ke
+  preset/custom scripts — UI, prefs, assets aur code sab saaf. Koi
+  hidden toggle ya wapas lane wala rasta nahi rakha gaya.
+
 ## Seemayein (honest list)
 
-- Generated app ka **icon abhi default** hai (custom icon = V3 idea).
 - HTML **single file** hona chahiye — CSS/JS usi file ke andar inline.
 - Signing key repo mein base64 form mein hai (password `spwebos123`) — ye ek
   throwaway **dev key** hai, sirf personal use ke liye. Kabhi public release
@@ -91,9 +119,8 @@ preview line me naam ka source bhi dikhta hai.
 - On-device signing apksig se hota hai; kisi phone par install error aaye to
   error message ke saath issue kholo — wahi sabse achha test data hai.
 
-## Roadmap (V3 ideas)
+## Roadmap
 
-- Generated app ka custom icon
 - ZIP se multi-file projects (assets folder ke saath)
 
 ---

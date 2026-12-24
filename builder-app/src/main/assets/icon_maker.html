@@ -12,6 +12,7 @@
   .hint { font-size:12px; color:#666; margin:0 0 10px; }
   label.lbl { display:block; font-size:13px; font-weight:bold; margin:14px 0 6px; }
   select { width:100%; padding:9px; font-size:15px; border:1px solid var(--line); border-radius:8px; background:#fff; }
+  input[type="text"] { width:100%; padding:10px; font-size:16px; border:1px solid var(--line); border-radius:8px; background:#fff; }
   input[type="range"] { width:100%; }
   input[type="color"] { width:56px; height:38px; border:1px solid var(--line); border-radius:8px; background:#fff; padding:2px; vertical-align:middle; }
   .row { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
@@ -33,7 +34,7 @@
 </head>
 <body>
 <h2>🎨 App Icon बनाओ</h2>
-<p class="hint">रंग + pattern चुनो — यही icon बने हुए app के launcher पर दिखेगा। Preview में गोल और चौकोर, दोनों रूप देख लो।</p>
+<p class="hint">रंग + pattern चुनो, चाहो तो icon पर text भी लिखो — यही icon बने हुए app के launcher पर दिखेगा। Preview में गोल और चौकोर, दोनों रूप देख लो।</p>
 
 <div class="stage">
   <canvas id="main" width="512" height="512"></canvas>
@@ -72,6 +73,15 @@
 </div>
 <input type="range" id="patSize" min="14" max="90" value="42">
 
+<label class="lbl">Icon पर text (optional)</label>
+<input type="text" id="iconText" maxlength="24" placeholder="जैसे: SP, Notes, मेरा App">
+<div class="row" style="margin-top:8px;">
+  <span style="font-size:13px;">Text रंग:</span>
+  <input type="color" id="textColor" value="#ffffff">
+  <span style="font-size:13px;">Text size:</span>
+</div>
+<input type="range" id="textSize" min="40" max="320" value="170">
+
 <div class="btns">
   <button class="act" id="saveBtn">✅ यह icon इस्तेमाल करो</button>
   <button class="act" id="clearBtn">↩️ Default icon</button>
@@ -89,6 +99,7 @@
   var $ = function (id) { return document.getElementById(id); };
   var bgColor = $('bgColor'), patColor = $('patColor');
   var pattern = $('pattern'), patSize = $('patSize');
+  var iconText = $('iconText'), textColor = $('textColor'), textSize = $('textSize');
 
   // Background colour swatches
   var swatchCols = ['#E91E63', '#D81B60', '#1E88E5', '#43A047', '#FB8C00',
@@ -228,16 +239,61 @@
     }
   }
 
+  // Icon ke beech me text: lamba text ho to apne aap chhota
+  // hokar fit ho jata hai, do line tak ja sakta hai. Halki si
+  // parchaai + kinara taaki pattern par bhi saaf padha jaye.
+  function drawText() {
+    var text = (iconText.value || '').trim();
+    if (!text) return;
+    var size = parseInt(textSize.value, 10);
+    var maxW = S * 0.84;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    function setFont(sz) {
+      ctx.font = 'bold ' + sz + 'px sans-serif';
+    }
+    setFont(size);
+    var words = text.split(/\s+/);
+    var lines = [text];
+    if (ctx.measureText(text).width > maxW && words.length > 1) {
+      // Do line me baanto — pehli line me aadhe shabd.
+      var half = Math.ceil(words.length / 2);
+      lines = [words.slice(0, half).join(' '), words.slice(half).join(' ')];
+    }
+    while (size > 28 && lines.some(function (ln) {
+      return ctx.measureText(ln).width > maxW;
+    })) {
+      size -= 8;
+      setFont(size);
+    }
+    ctx.fillStyle = textColor.value;
+    ctx.strokeStyle = 'rgba(0,0,0,0.35)';
+    ctx.lineWidth = Math.max(2, size / 18);
+    ctx.shadowColor = 'rgba(0,0,0,0.35)';
+    ctx.shadowBlur = Math.max(2, size / 22);
+    ctx.shadowOffsetY = Math.max(1, size / 40);
+    var lineH = size * 1.12;
+    var startY = S / 2 - (lines.length - 1) * lineH / 2;
+    lines.forEach(function (ln, i) {
+      var y = startY + i * lineH;
+      ctx.strokeText(ln, S / 2, y);
+      ctx.fillText(ln, S / 2, y);
+    });
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetY = 0;
+  }
+
   function draw() {
     ctx.clearRect(0, 0, S, S);
     ctx.fillStyle = bgColor.value;
     ctx.fillRect(0, 0, S, S);
     drawPattern();
+    drawText();
     pvR.drawImage(main, 0, 0, 184, 184);
     pvC.drawImage(main, 0, 0, 184, 184);
   }
 
-  [bgColor, patColor, pattern, patSize]
+  [bgColor, patColor, pattern, patSize, iconText, textColor, textSize]
     .forEach(function (el) {
       el.addEventListener('input', draw);
       el.addEventListener('change', draw);
