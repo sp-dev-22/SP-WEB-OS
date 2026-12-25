@@ -81,6 +81,30 @@ Koi source na mile tabhi purana default "Web App" banta hai. Jo naam
 mila, usi se us app ka alag package id bhi banta hai, aur builder ki
 preview line me naam ka source bhi dikhta hai.
 
+## V6.2.1 — attachment download + multiple upload fix (2026-12-25)
+
+- **Attachment (blob) download theek:** Muse jaise sites file ko
+  fetch karke blob banate hain, phir `<a download>` click karke
+  blob URL turant revoke kar dete hain, ya `showSaveFilePicker`
+  mangte hain jo WebView me hota hi nahi — isliye site
+  "download failed" dikha deti thi, jabki direct https link theek
+  chalta tha. Ab har page par ek chhota shim lagta hai: blob yaad
+  rakhta hai (revoke ke baad bhi), blob/data download click aur
+  `showSaveFilePicker` ko bridge se Downloads folder me save
+  karta hai, aur `window.open(blob:)` ko bhi download banata hai.
+  Popup window ko bhi JS, bridge aur download listener milta hai.
+  32 MB se badi blob file par saaf message aata hai (direct link
+  use karo) taaki kam-RAM phone ki memory na bhare.
+- **Multiple files upload theek:** file picker ab seedha
+  DocumentsUI (`ACTION_OPEN_DOCUMENT`) se khulta hai — pehle
+  chooser ke andar intent jane se kuch phones par multiple-select
+  gum ho jata tha. Accept types saaf karke diye jate hain aur
+  chuni hui saari files page ko milti hain. Pehli file par
+  long-press karke baaki files chuno.
+- Dhyaan: fix generated package ke andar jata hai, isliye naya
+  builder install karke package **phir se banana** padega — purana
+  package update nahi hoga.
+
 ## V6.2 — browser bar, ⭐ panel, downloads aur night mode (2026-12-24)
 
 - **Browser basic features:** Har generated app me upar browser bar —

@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.DownloadManager;
 import android.app.PictureInPictureParams;
+import android.content.ClipData;
 import android.content.ContentValues;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -343,6 +344,10 @@ public class MainActivity extends Activity {
                 if (pHist) recordHistory(url, view.getTitle());
                 pageLoading = false;
                 updateBrowserBar(url);
+                // v6.2.1: blob/save-picker download shim (Muse jaise
+                // attachment downloads ke liye) — har page par, guard
+                // ke saath taaki dobara na lage.
+                injectDownloadShim(view);
                 // Night mode: naye page par bhi (bina reload ke).
                 if (pNight) applyNightCss(view, true);
                 // Ask for the notifications permission once, like browsers do.
@@ -380,12 +385,45 @@ public class MainActivity extends Activity {
                     view.loadUrl(url);
                     return true;
                 }
+                // v6.2.1: popup/temp window ko bhi poori taakat do —
+                // pehle isme JS, bridge aur download listener hi nahi
+                // the, isliye window.open se aaya download (jaise Muse
+                // attachment) yahin gum ho jata tha.
                 WebView temp = new WebView(MainActivity.this);
+                WebSettings ts = temp.getSettings();
+                ts.setJavaScriptEnabled(true);
+                ts.setDomStorageEnabled(true);
+                ts.setAllowFileAccess(true);
+                ts.setAllowContentAccess(true);
+                ts.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+                ts.setJavaScriptCanOpenWindowsAutomatically(true);
+                ts.setSupportMultipleWindows(true);
+                CookieManager.getInstance().setAcceptThirdPartyCookies(temp, true);
+                temp.addJavascriptInterface(new SpWebOsBridge(), "SpWebOS");
+                temp.setDownloadListener((url, userAgent, contentDisposition,
+                        mimeType, contentLength) ->
+                        startDownload(temp, url, userAgent, contentDisposition, mimeType));
+                temp.setWebChromeClient(new WebChromeClient() {
+                    @Override
+                    public boolean onShowFileChooser(WebView v,
+                            ValueCallback<Uri[]> callback, FileChooserParams params) {
+                        return handleFileChooser(callback, params);
+                    }
+                });
                 temp.setWebViewClient(new WebViewClient() {
                     @Override
                     public boolean shouldOverrideUrlLoading(WebView v, String u) {
+                        if (u != null && (u.startsWith("blob:") || u.startsWith("data:"))) {
+                            // Popup me khula blob/data = download hi hai.
+                            startDownload(v, u, null, null, null);
+                            return true;
+                        }
                         webView.loadUrl(u);
                         return true;
+                    }
+                    @Override
+                    public void onPageFinished(WebView v, String u) {
+                        injectDownloadShim(v);
                     }
                 });
                 WebView.WebViewTransport transport =
@@ -454,22 +492,7 @@ public class MainActivity extends Activity {
             @Override
             public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback,
                                              FileChooserParams params) {
-                if (filePathCallback != null) filePathCallback.onReceiveValue(null);
-                filePathCallback = callback;
-                try {
-                    Intent intent = params.createIntent();
-                    // multiple wala input ho to picker me kai files
-                    // ek saath chunne do (pehli par long-press).
-                    if (params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE) {
-                        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
-                    }
-                    startActivityForResult(
-                            Intent.createChooser(intent, "File chuno"), REQ_FILE_CHOOSER);
-                } catch (Exception e) {
-                    filePathCallback = null;
-                    return false;
-                }
-                return true;
+                return handleFileChooser(callback, params);
             }
 
             // ---- HTML5 fullscreen (video) ----
@@ -496,7 +519,7 @@ public class MainActivity extends Activity {
 
         // ---- Downloads (http/https/blob/data — v6.2) ----
         webView.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) ->
-                startDownload(url, userAgent, contentDisposition, mimeType));
+                startDownload(webView, url, userAgent, contentDisposition, mimeType));
 
         // ---- SpWebOS JS bridge: notifications + background keep-alive ----
         NotifyHelper.ensureChannel(this);
@@ -745,7 +768,7 @@ public class MainActivity extends Activity {
      *  http/https = DownloadManager (cookie/UA ke saath),
      *  blob: = page se hi file padhkar save, data: = seedha decode.
      *  Baaki schemes Android ko; kuch na bane to saaf error toast. */
-    private void startDownload(String url, String userAgent,
+    private void startDownload(WebView source, String url, String userAgent,
                                String contentDisposition, String mimeType) {
         if (url == null || url.isEmpty()) {
             Toast.makeText(this, "❌ Download ka link khaali hai", Toast.LENGTH_LONG).show();
@@ -779,7 +802,7 @@ public class MainActivity extends Activity {
                 Toast.makeText(this, "⬇️ Download shuru: " + fileName
                         + " (Downloads folder me milega)", Toast.LENGTH_LONG).show();
             } else if (lower.startsWith("blob:")) {
-                downloadBlob(url, fileName, mimeType);
+                downloadBlob(source, url, fileName, mimeType);
             } else if (lower.startsWith("data:")) {
                 downloadDataUrl(url, fileName, mimeType);
             } else {
@@ -802,21 +825,172 @@ public class MainActivity extends Activity {
 
     /** blob: URL sirf page ke andar zinda hota hai — page se hi
      *  fetch karke base64 me bridge ko bhejo, wahan file banti hai. */
-    private void downloadBlob(String url, String fileName, String mimeType) {
+    private void downloadBlob(WebView source, String url, String fileName, String mimeType) {
         Toast.makeText(this, "⬇️ Download taiyaar ho raha hai: " + fileName,
                 Toast.LENGTH_SHORT).show();
+        WebView view = source != null ? source : webView;
+        // Shim ka registry pehle (site URL revoke kar de to bhi blob
+        // haath me rehta hai), warna seedha fetch. Dono fail hon to
+        // wajah ke saath toast — chupchaap fail nahi.
         String js = "(function(){try{"
-                + "fetch(" + JSONObject.quote(url) + ").then(function(r){return r.blob();})"
-                + ".then(function(b){var fr=new FileReader();"
-                + "fr.onload=function(){var s=String(fr.result);"
-                + "var i=s.indexOf(',');"
-                + "SpWebOS.saveDownload(" + JSONObject.quote(fileName) + ","
-                + "b.type||" + JSONObject.quote(mimeType == null ? "" : mimeType) + ","
-                + "i>=0?s.substring(i+1):'');};"
-                + "fr.readAsDataURL(b);})"
+                + "if(window.__spSaveBlob){window.__spSaveBlob("
+                + JSONObject.quote(url) + "," + JSONObject.quote(fileName) + ","
+                + JSONObject.quote(mimeType == null ? "" : mimeType) + ");return;}"
+                + "fetch(" + JSONObject.quote(url) + ").then(function(r){"
+                + "if(!r.ok)throw new Error('HTTP '+r.status);return r.blob();})"
+                + ".then(function(b){window.__spBlobToBridge&&window.__spBlobToBridge(b,"
+                + JSONObject.quote(fileName) + ");})"
                 + ".catch(function(e){SpWebOS.toast('❌ Download nahi ho paya: '+e);});"
                 + "}catch(e){SpWebOS.toast('❌ Download nahi ho paya: '+e);}})();";
-        webView.evaluateJavascript(js, null);
+        view.evaluateJavascript(js, null);
+    }
+
+    /** v6.2.1 download shim — Muse jaise sites attachment ko fetch
+     *  karke blob banate hain, phir ya to <a download> click karte
+     *  hain (aur blob URL turant revoke kar dete hain), ya
+     *  showSaveFilePicker mangte hain jo WebView me hota hi nahi —
+     *  dono haal me site 'download failed' dikha deti thi, jabki
+     *  direct https link theek chalta tha. Shim:
+     *  1) createObjectURL wale blob yaad rakhta hai (revoke ke baad
+     *     bhi, aakhiri 5 tak — memory bandhi rahe);
+     *  2) blob:/data: wale <a download> click ko bridge se save
+     *     karta hai;
+     *  3) showSaveFilePicker ka fallback deta hai (writable stream
+     *     ke chunks jodkar bridge ko bhejta hai);
+     *  4) window.open(blob:/data:) ko download bana deta hai.
+     *  Guard flag se ek page par ek hi baar lagta hai. */
+    private void injectDownloadShim(WebView view) {
+        if (view == null) return;
+        String js = "(function(){try{"
+            + "if(window.__spDlShim)return;window.__spDlShim=1;"
+            + "var reg={},order=[];"
+            + "var co=URL.createObjectURL.bind(URL),ro=URL.revokeObjectURL.bind(URL);"
+            + "URL.createObjectURL=function(b){var u=co(b);"
+            + "try{reg[u]=b;order.push(u);while(order.length>5){delete reg[order.shift()];}}catch(e){}"
+            + "return u;};"
+            + "URL.revokeObjectURL=function(u){try{ro(u);}catch(e){}};"
+            + "window.__spBlobToBridge=function(b,name){try{"
+            + "if(b.size>33554432){SpWebOS.toast('❌ File bahut badi hai (32 MB se upar) — direct link se download karo');return;}"
+            + "var fr=new FileReader();"
+            + "fr.onload=function(){var s=String(fr.result);var i=s.indexOf(',');"
+            + "SpWebOS.saveDownload(name||'download',b.type||'',i>=0?s.substring(i+1):'');};"
+            + "fr.onerror=function(){SpWebOS.toast('❌ Download nahi ho paya: file padhi nahi gayi');};"
+            + "fr.readAsDataURL(b);}catch(e){SpWebOS.toast('❌ Download nahi ho paya: '+e);}};"
+            + "window.__spSaveBlob=function(u,name,mime){"
+            + "var b=reg[u];if(b){window.__spBlobToBridge(b,name);return;}"
+            + "fetch(u).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.blob();})"
+            + ".then(function(b2){window.__spBlobToBridge(b2,name);})"
+            + ".catch(function(e){SpWebOS.toast('❌ Download nahi ho paya: '+e);});};"
+            + "document.addEventListener('click',function(ev){try{"
+            + "var a=ev.target&&ev.target.closest?ev.target.closest('a[download]'):null;"
+            + "if(!a)return;var href=a.href||'';"
+            + "if(href.indexOf('blob:')===0){ev.preventDefault();ev.stopPropagation();"
+            + "window.__spSaveBlob(href,a.getAttribute('download')||'download','');}"
+            + "else if(href.indexOf('data:')===0){ev.preventDefault();ev.stopPropagation();"
+            + "fetch(href).then(function(r){return r.blob();})"
+            + ".then(function(b){window.__spBlobToBridge(b,a.getAttribute('download')||'download');})"
+            + ".catch(function(e){SpWebOS.toast('❌ Download nahi ho paya: '+e);});}"
+            + "}catch(e){}},true);"
+            + "if(!window.showSaveFilePicker){"
+            + "window.showSaveFilePicker=function(opts){return new Promise(function(res){"
+            + "var name=(opts&&opts.suggestedName)||'download';var chunks=[];"
+            + "res({kind:'file',name:name,"
+            + "queryPermission:function(){return Promise.resolve('granted');},"
+            + "requestPermission:function(){return Promise.resolve('granted');},"
+            + "createWritable:function(){return Promise.resolve({"
+            + "write:function(d){chunks.push(d);return Promise.resolve();},"
+            + "seek:function(){return Promise.resolve();},"
+            + "truncate:function(){chunks=[];return Promise.resolve();},"
+            + "close:function(){try{var b=new Blob(chunks);"
+            + "window.__spBlobToBridge(b,name);}catch(e){"
+            + "SpWebOS.toast('❌ Download nahi ho paya: '+e);}"
+            + "return Promise.resolve();}});}});});};}"
+            + "var wo=window.open;"
+            + "window.open=function(u){try{"
+            + "if(typeof u==='string'&&(u.indexOf('blob:')===0||u.indexOf('data:')===0)){"
+            + "if(u.indexOf('blob:')===0)window.__spSaveBlob(u,'download','');"
+            + "else fetch(u).then(function(r){return r.blob();})"
+            + ".then(function(b){window.__spBlobToBridge(b,'download');});"
+            + "return{closed:false,close:function(){},focus:function(){},"
+            + "location:{href:u}};}}catch(e){}"
+            + "return wo.apply(window,arguments);};"
+            + "}catch(e){}})();";
+        try { view.evaluateJavascript(js, null); } catch (Exception ignored) { }
+    }
+
+    /** v6.2.1 file chooser — multiple upload ka ilaaj. Pehle
+     *  createChooser ke andar intent jata tha aur kuch phones
+     *  (XOS) par EXTRA_ALLOW_MULTIPLE wahi gum ho jata tha, isliye
+     *  ek se zyada file chun hi nahi pate the. Ab seedha
+     *  ACTION_OPEN_DOCUMENT (DocumentsUI) khulta hai, accept types
+     *  saaf karke diye jate hain, aur result ke saare Uri (ClipData
+     *  samet) callback ko milte hain — callback hamesha ek hi baar,
+     *  cancel par null. */
+    private boolean handleFileChooser(ValueCallback<Uri[]> callback,
+                                      WebChromeClient.FileChooserParams params) {
+        if (filePathCallback != null) filePathCallback.onReceiveValue(null);
+        filePathCallback = callback;
+        boolean multiple = params.getMode()
+                == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE;
+        try {
+            if (params.isCaptureEnabled()) {
+                // Camera capture wala input — WebView ka apna intent.
+                startActivityForResult(params.createIntent(), REQ_FILE_CHOOSER);
+                return true;
+            }
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, multiple);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            // Accept types: ek saaf MIME ho to wahi, kai hon to
+            // */* + EXTRA_MIME_TYPES, extension (.pdf) ko MIME banao.
+            List<String> mimes = new ArrayList<>();
+            String[] accept = params.getAcceptTypes();
+            if (accept != null) {
+                for (String a : accept) {
+                    if (a == null) continue;
+                    for (String part : a.split(",")) {
+                        String t = part.trim().toLowerCase(Locale.ROOT);
+                        if (t.isEmpty()) continue;
+                        if (t.startsWith(".")) {
+                            String m = android.webkit.MimeTypeMap.getSingleton()
+                                    .getMimeTypeFromExtension(t.substring(1));
+                            if (m != null) t = m; else continue;
+                        }
+                        if (t.contains("/") && !mimes.contains(t)) mimes.add(t);
+                    }
+                }
+            }
+            if (mimes.size() == 1) {
+                intent.setType(mimes.get(0));
+            } else {
+                intent.setType("*/*");
+                if (mimes.size() > 1) {
+                    intent.putExtra(Intent.EXTRA_MIME_TYPES,
+                            mimes.toArray(new String[0]));
+                }
+            }
+            try {
+                startActivityForResult(intent, REQ_FILE_CHOOSER);
+            } catch (Exception noDocUi) {
+                // DocumentsUI na mile to GET_CONTENT, phir chooser.
+                intent.setAction(Intent.ACTION_GET_CONTENT);
+                try {
+                    startActivityForResult(intent, REQ_FILE_CHOOSER);
+                } catch (Exception noPicker) {
+                    startActivityForResult(
+                            Intent.createChooser(intent, "Choose file"),
+                            REQ_FILE_CHOOSER);
+                }
+            }
+        } catch (Exception e) {
+            ValueCallback<Uri[]> cb = filePathCallback;
+            filePathCallback = null;
+            if (cb != null) cb.onReceiveValue(null);
+            Toast.makeText(this, "❌ File picker nahi khula: " + e.getMessage(),
+                    Toast.LENGTH_LONG).show();
+        }
+        return true;
     }
 
     /** data: URL ko seedha decode karke Downloads me save karo. */
@@ -2086,6 +2260,14 @@ public class MainActivity extends Activity {
          *  Downloads folder me file ban jata hai. */
         @JavascriptInterface
         public void saveDownload(String fileName, String mimeType, String base64) {
+            // 32 MB se badi file base64 me bridge se lane par Go
+            // phone ki memory bhar sakti hai — saaf mana karo.
+            if (base64 != null && base64.length() > 45000000) {
+                runOnUiThread(() -> Toast.makeText(MainActivity.this,
+                        "❌ File bahut badi hai (32 MB se upar) — direct link se download karo",
+                        Toast.LENGTH_LONG).show());
+                return;
+            }
             try {
                 byte[] bytes = android.util.Base64.decode(
                         base64 == null ? "" : base64, android.util.Base64.DEFAULT);
@@ -2152,13 +2334,44 @@ public class MainActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQ_FILE_CHOOSER) {
-            if (filePathCallback != null) {
+            ValueCallback<Uri[]> cb = filePathCallback;
+            filePathCallback = null;
+            if (cb != null) {
                 Uri[] results = null;
-                if (resultCode == RESULT_OK) {
-                    results = WebChromeClient.FileChooserParams.parseResult(resultCode, data);
+                if (resultCode == RESULT_OK && data != null) {
+                    // Saare chune hue Uri jama karo: ClipData (multiple),
+                    // akela data Uri, warna WebView ka parseResult.
+                    List<Uri> uris = new ArrayList<>();
+                    ClipData clip = data.getClipData();
+                    if (clip != null) {
+                        for (int i = 0; i < clip.getItemCount(); i++) {
+                            Uri u = clip.getItemAt(i).getUri();
+                            if (u != null && !uris.contains(u)) uris.add(u);
+                        }
+                    }
+                    if (uris.isEmpty() && data.getData() != null) {
+                        uris.add(data.getData());
+                    }
+                    if (uris.isEmpty()) {
+                        Uri[] parsed = WebChromeClient.FileChooserParams
+                                .parseResult(resultCode, data);
+                        if (parsed != null) {
+                            for (Uri u : parsed) {
+                                if (u != null && !uris.contains(u)) uris.add(u);
+                            }
+                        }
+                    }
+                    // Upload ke beech process mare to bhi permission
+                    // bachi rahe (jahan system de).
+                    for (Uri u : uris) {
+                        try {
+                            getContentResolver().takePersistableUriPermission(u,
+                                    Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        } catch (Exception ignored) { }
+                    }
+                    if (!uris.isEmpty()) results = uris.toArray(new Uri[0]);
                 }
-                filePathCallback.onReceiveValue(results);
-                filePathCallback = null;
+                cb.onReceiveValue(results);
             }
         }
     }
