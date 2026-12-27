@@ -14,6 +14,12 @@ One APK, two icons:
 3. Generated apps keep their own data, cookies and settings. The ⭐ control panel inside each generated app offers night mode, ad block, background play, picture-in-picture, desktop mode, history, app lock and more. The star can be dragged to either edge, where it half-hides.
 4. Auto-save writes each build's HTML, APK and icon to `Downloads/SP WEB OS/<AppName>/`, or to a folder you choose in Settings.
 
+## v6.4.0
+
+- **Login Sync Shortcuts:** a URL app can now be created as a pinned home-screen shortcut instead of an APK. The shortcut opens inside SP WEB OS with the star menu, gestures, BG play and desktop mode, and shares SP Browser's cookies — log in once in the browser and the shortcut is already logged in. Create one from Home (URL App → Create Shortcut), from SP Browser's menu (Add shortcut), and manage them in the Builder's Shortcuts tab (open, pin, edit, delete).
+- **Shortcut or APK?** Use a **shortcut** for your primary ID on a site (same login as SP Browser, app-like window). Build an **APK** when you want a separate ID on the same site — each generated app keeps its own cookies and login.
+- **Separate tasks:** Builder, SP Browser and every shortcut now run in their own Recent tasks, so opening one never reloads or replaces another.
+
 ## v6.3.1
 
 - **Web wrappers:** no more HTTP-error toast (the page shows its own message); stronger attachment-download shim (injected at page start and after in-page navigation, blob/data anchors with or without a `download` attribute, `window.open`, save-file picker), with a clear error toast if a download still fails.

@@ -1706,6 +1706,12 @@ public class BrowserActivity extends Activity {
                 closeSheet();
             });
         }
+        if (hasPage) {
+            addMenuRow(col, "Add shortcut", () -> {
+                closeSheet();
+                addShortcutForCurrentPage();
+            });
+        }
         addMenuRow(col, "History", this::showHistorySheet);
         addMenuRow(col, "Bookmarks", this::showBookmarksSheet);
         addMenuRow(col, "Downloads", this::showDownloadsSheet);
@@ -1745,6 +1751,28 @@ public class BrowserActivity extends Activity {
         });
         addMenuRow(col, "Settings", this::showSettingsSheet);
         showSheet("Menu", col);
+    }
+
+    /** Current page ka Login Sync Shortcut banao (v6.4): Builder ki
+     *  Shortcuts list me judta hai aur home screen par pin hota hai.
+     *  Login isi APK ka hai, isliye shortcut me bhi wahi milega. */
+    private void addShortcutForCurrentPage() {
+        Tab t = activeTab();
+        if (t == null || t.url == null || !t.url.startsWith("http")) {
+            toast("Open a website first");
+            return;
+        }
+        String name = t.title == null ? "" : t.title.trim();
+        if (name.isEmpty()) name = ShortcutStore.hostOf(t.url);
+        if (name.length() > 30) name = name.substring(0, 30).trim();
+        ShortcutStore.Item it = new ShortcutStore.Item();
+        it.id = ShortcutStore.newId();
+        it.name = name;
+        it.url = t.url;
+        ShortcutStore.upsert(this, it);
+        toast("Shortcut added: " + name);
+        ShortcutStore.fetchFaviconAsync(getApplicationContext(), it, () ->
+                runOnUiThread(() -> ShortcutStore.requestPin(this, it)));
     }
 
     private void showSettingsSheet() {

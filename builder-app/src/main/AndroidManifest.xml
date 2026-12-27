@@ -15,6 +15,9 @@
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Shortcut BG Play keep-alive service ke liye. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
 
     <!-- Hardware optional hai: bina camera/mic/location wale phone par
          bhi app install ho jaye. -->
@@ -29,10 +32,14 @@
         android:usesCleartextTraffic="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
 
+        <!-- Builder, Browser aur har Shortcut Recent me alag-alag
+             tasks me chalte hain (alag taskAffinity + singleTask),
+             taaki ek khulne se doosra crash/reload na ho. -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:launchMode="singleTop">
+            android:launchMode="singleTask"
+            android:taskAffinity="com.sp.webos.builder">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -46,7 +53,8 @@
             android:exported="true"
             android:label="SP Browser"
             android:icon="@drawable/ic_browser"
-            android:launchMode="singleTop"
+            android:launchMode="singleTask"
+            android:taskAffinity="com.sp.webos.browser"
             android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize|uiMode">
             <intent-filter>
@@ -61,5 +69,21 @@
                 <data android:scheme="https" />
             </intent-filter>
         </activity>
+        <!-- Login Sync Shortcut window: har shortcut unique data Uri
+             + NEW_DOCUMENT se apna Recent task rakhta hai; cookies
+             isi APK ki hain isliye login Browser se sync rehta hai. -->
+        <activity
+            android:name=".ShortcutActivity"
+            android:exported="true"
+            android:label="Shortcut"
+            android:launchMode="singleTop"
+            android:documentLaunchMode="always"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize|uiMode" />
+
+        <service
+            android:name=".ShortcutActivity$BgService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
     </application>
 </manifest>

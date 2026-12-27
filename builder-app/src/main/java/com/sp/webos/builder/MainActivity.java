@@ -157,6 +157,8 @@ public class MainActivity extends Activity {
     // contentFrame pattern par hi.
     private View overlayPage;
     private Button installBtn;
+    private Button shortcutBtn;
+    private TextView shortcutNote;
     private ImageView iconPreview;
     private TextView iconStatus;
     private byte[] pickedHtml;
@@ -174,11 +176,12 @@ public class MainActivity extends Activity {
     private View iconMakerPage;
     private WebView iconMakerWebView;
 
-    // Tabs: Home / HTMLs / APKs / Settings
+    // Tabs: Home / HTMLs / APKs / Shortcuts / Settings
     private static final int TAB_HOME = 0;
     private static final int TAB_HTML = 1;
     private static final int TAB_APK = 2;
-    private static final int TAB_SETTINGS = 3;
+    private static final int TAB_SHORTCUTS = 3;
+    private static final int TAB_SETTINGS = 4;
     private ScrollView[] tabViews;
     private Button[] tabBtns;
     private int currentTab = TAB_HOME;
@@ -192,6 +195,9 @@ public class MainActivity extends Activity {
     private EditText apkSearch;
     private TextView apkHeader;
     private LinearLayout apkList;
+
+    // Shortcuts tab (v6.4 Login Sync)
+    private LinearLayout shortcutList;
 
     // Settings: chuna hua auto-save folder dikhane wala text
     private TextView saveFolderValue;
@@ -317,11 +323,16 @@ public class MainActivity extends Activity {
         apkScroll.addView(buildApkTab());
         content.addView(apkScroll);
 
+        ScrollView shortcutScroll = new ScrollView(this);
+        shortcutScroll.addView(buildShortcutsTab());
+        content.addView(shortcutScroll);
+
         ScrollView settingsScroll = new ScrollView(this);
         settingsScroll.addView(buildSettingsTab());
         content.addView(settingsScroll);
 
-        tabViews = new ScrollView[]{homeScroll, htmlScroll, apkScroll, settingsScroll};
+        tabViews = new ScrollView[]{homeScroll, htmlScroll, apkScroll,
+                shortcutScroll, settingsScroll};
 
         // Tab bar ke upar patli si border line
         View divider = new View(this);
@@ -335,14 +346,14 @@ public class MainActivity extends Activity {
         tabBar.setPadding(dp(6), dp(6), dp(6), dp(6));
         root.addView(tabBar);
 
-        String[] labels = {"🏠 Home", "📄 HTMLs", "📦 APKs", "⚙️ Settings"};
+        String[] labels = {"🏠 Home", "📄 HTMLs", "📦 APKs", "🔗 Shortcuts", "⚙️ Settings"};
         tabBtns = new Button[labels.length];
         for (int i = 0; i < labels.length; i++) {
             final int idx = i;
             Button b = new Button(this);
             b.setText(labels[i]);
             b.setAllCaps(false);
-            b.setTextSize(12);
+            b.setTextSize(11);
             b.setMinHeight(0);
             b.setMinWidth(0);
             b.setPadding(dp(4), dp(9), dp(4), dp(9));
@@ -401,6 +412,7 @@ public class MainActivity extends Activity {
         }
         if (idx == TAB_HTML) refreshHtmlList();
         if (idx == TAB_APK) refreshApkList();
+        if (idx == TAB_SHORTCUTS) refreshShortcutList();
         if (idx == TAB_SETTINGS) refreshSaveFolderRow();
     }
 
@@ -534,10 +546,23 @@ public class MainActivity extends Activity {
         refreshIconPreview();
 
         Button buildBtn = new Button(this);
-        buildBtn.setText("🚀 Build APK");
+        buildBtn.setText("🚀 Build APK (separate ID)");
         stylePrimary(buildBtn);
         buildBtn.setOnClickListener(v -> build());
         root.addView(buildBtn, lp(14));
+
+        // v6.4 Login Sync Shortcut: URL app ke liye doosra rasta.
+        // Shortcut isi APK me khulta hai, isliye login SP Browser
+        // ke saath sync rehta hai. Alag ID chahiye to APK banao.
+        shortcutBtn = new Button(this);
+        shortcutBtn.setText("🔗 Create Shortcut (login sync)");
+        styleOutline(shortcutBtn);
+        shortcutBtn.setOnClickListener(v -> createShortcutFromHome());
+        root.addView(shortcutBtn, lp(8));
+
+        shortcutNote = bodyText("Shortcut: same login as SP Browser. "
+                + "APK: separate app, separate login.");
+        root.addView(shortcutNote, lp(6));
 
         installBtn = new Button(this);
         installBtn.setText("📲 Install Built APK");
@@ -555,13 +580,234 @@ public class MainActivity extends Activity {
         return root;
     }
 
+
+    // ------------------------------------------------- Shortcuts tab (v6.4)
+
+    /** Home se shortcut banao: URL type + naam + URL chahiye. */
+    private void createShortcutFromHome() {
+        if (!"url".equals(appType)) {
+            Toast.makeText(this, "Shortcuts are for URL apps only.",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String url = ShortcutStore.normalizeUrl(
+                urlBox.getText().toString());
+        if (url.isEmpty() || !url.contains(".")) {
+            Toast.makeText(this, "Enter a website URL first.",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String name = typedName();
+        if (name.isEmpty()) name = ShortcutStore.hostOf(url);
+        ShortcutStore.Item it = new ShortcutStore.Item();
+        it.id = ShortcutStore.newId();
+        it.name = name;
+        it.url = url;
+        ShortcutStore.upsert(this, it);
+        setStatus("Shortcut created: " + name
+                + ". Pin it to the home screen from the Shortcuts tab.");
+        // Favicon aane par pin request (icon sahi lagega).
+        ShortcutStore.fetchFaviconAsync(getApplicationContext(), it, () ->
+                runOnUiThread(() -> {
+                    ShortcutStore.requestPin(this, it);
+                    refreshShortcutList();
+                }));
+        showTab(TAB_SHORTCUTS);
+    }
+
+    private LinearLayout buildShortcutsTab() {
+        LinearLayout root = tabColumn();
+        root.addView(heading("🔗 Shortcuts", 20));
+        root.addView(bodyText("Login sync shortcuts: same login as "
+                + "SP Browser. For a separate ID, build an APK instead."),
+                lp(6));
+        shortcutList = new LinearLayout(this);
+        shortcutList.setOrientation(LinearLayout.VERTICAL);
+        root.addView(shortcutList, lp(10));
+        refreshShortcutList();
+        return root;
+    }
+
+    private void refreshShortcutList() {
+        if (shortcutList == null) return;
+        shortcutList.removeAllViews();
+        List<ShortcutStore.Item> items = ShortcutStore.load(this);
+        if (items.isEmpty()) {
+            shortcutList.addView(bodyText("No shortcuts yet. "
+                    + "Create one from Home (URL App) or from "
+                    + "SP Browser menu: Add shortcut."));
+            return;
+        }
+        for (final ShortcutStore.Item it : items) {
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.VERTICAL);
+            card.setBackground(roundedBg(CARD_BG, 12, BORDER));
+            card.setPadding(dp(14), dp(12), dp(14), dp(12));
+
+            LinearLayout top = new LinearLayout(this);
+            top.setOrientation(LinearLayout.HORIZONTAL);
+            top.setGravity(Gravity.CENTER_VERTICAL);
+            ImageView icon = new ImageView(this);
+            try {
+                java.io.File f = ShortcutStore.iconFile(this, it.id);
+                if (f.exists()) {
+                    Bitmap bmp = BitmapFactory.decodeFile(f.getAbsolutePath());
+                    if (bmp != null) icon.setImageBitmap(bmp);
+                }
+            } catch (Exception ignored) { }
+            top.addView(icon, new LinearLayout.LayoutParams(dp(40), dp(40)));
+            LinearLayout texts = new LinearLayout(this);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            texts.setPadding(dp(12), 0, 0, 0);
+            TextView name = new TextView(this);
+            name.setText(it.name);
+            name.setTextSize(16);
+            name.setTextColor(DARK_TEXT);
+            name.setTypeface(null, Typeface.BOLD);
+            texts.addView(name);
+            TextView url = new TextView(this);
+            url.setText(it.url);
+            url.setTextSize(12);
+            url.setTextColor(GREY_TEXT);
+            url.setSingleLine(true);
+            texts.addView(url);
+            top.addView(texts);
+            card.addView(top);
+
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setPadding(0, dp(10), 0, 0);
+            Button open = new Button(this);
+            open.setText("Open");
+            styleSmall(open);
+            open.setOnClickListener(v -> {
+                try {
+                    startActivity(ShortcutStore.openIntent(this, it));
+                } catch (Exception e) {
+                    Toast.makeText(this, "Could not open: " + e.getMessage(),
+                            Toast.LENGTH_SHORT).show();
+                }
+            });
+            row.addView(open);
+            Button pin = new Button(this);
+            pin.setText("Pin");
+            styleSmall(pin);
+            pin.setOnClickListener(v -> ShortcutStore.requestPin(this, it));
+            LinearLayout.LayoutParams pinLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT);
+            pinLp.leftMargin = dp(8);
+            row.addView(pin, pinLp);
+            Button edit = new Button(this);
+            edit.setText("Edit");
+            styleSmall(edit);
+            edit.setOnClickListener(v -> editShortcut(it));
+            LinearLayout.LayoutParams editLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT);
+            editLp.leftMargin = dp(8);
+            row.addView(edit, editLp);
+            Button del = new Button(this);
+            del.setText("Delete");
+            styleSmall(del);
+            del.setTextColor(RED);
+            del.setOnClickListener(v -> new AlertDialog.Builder(this)
+                    .setTitle("Delete shortcut?")
+                    .setMessage(it.name + " will be removed from this list. "
+                            + "If its icon is on your home screen, remove "
+                            + "that icon yourself.")
+                    .setPositiveButton("Delete", (d, w) -> {
+                        ShortcutStore.delete(this, it.id);
+                        refreshShortcutList();
+                    })
+                    .setNegativeButton("Cancel", null)
+                    .show());
+            LinearLayout.LayoutParams delLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT);
+            delLp.leftMargin = dp(8);
+            row.addView(del, delLp);
+            card.addView(row);
+
+            shortcutList.addView(card, lp(10));
+        }
+    }
+
+    /** Shortcut edit: naam, URL aur per-shortcut settings. */
+    private void editShortcut(final ShortcutStore.Item it) {
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(20), dp(10), dp(20), dp(10));
+
+        final EditText nameBox2 = new EditText(this);
+        nameBox2.setHint("Name");
+        nameBox2.setSingleLine(true);
+        nameBox2.setText(it.name);
+        styleField(nameBox2);
+        col.addView(nameBox2);
+
+        final EditText urlBox2 = new EditText(this);
+        urlBox2.setHint("Website URL");
+        urlBox2.setSingleLine(true);
+        urlBox2.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_URI);
+        urlBox2.setText(it.url);
+        styleField(urlBox2);
+        col.addView(urlBox2, lp(8));
+
+        final Switch swGest = new Switch(this);
+        swGest.setText("Gestures");
+        swGest.setTextColor(DARK_TEXT);
+        swGest.setChecked(it.gestures);
+        swGest.setPadding(0, dp(8), 0, dp(4));
+        col.addView(swGest);
+        final Switch swBg = new Switch(this);
+        swBg.setText("BG Play");
+        swBg.setTextColor(DARK_TEXT);
+        swBg.setChecked(it.bgPlay);
+        swBg.setPadding(0, dp(4), 0, dp(4));
+        col.addView(swBg);
+        final Switch swDesk = new Switch(this);
+        swDesk.setText("Desktop mode");
+        swDesk.setTextColor(DARK_TEXT);
+        swDesk.setChecked(it.desktop);
+        swDesk.setPadding(0, dp(4), 0, dp(4));
+        col.addView(swDesk);
+
+        new AlertDialog.Builder(this)
+                .setTitle("Edit shortcut")
+                .setView(col)
+                .setPositiveButton("Save", (d, w) -> {
+                    String name = nameBox2.getText().toString().trim();
+                    String url = ShortcutStore.normalizeUrl(
+                            urlBox2.getText().toString());
+                    if (name.isEmpty() || url.isEmpty()) {
+                        Toast.makeText(this, "Name and URL are required.",
+                                Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    it.name = name;
+                    it.url = url;
+                    it.gestures = swGest.isChecked();
+                    it.bgPlay = swBg.isChecked();
+                    it.desktop = swDesk.isChecked();
+                    ShortcutStore.upsert(this, it);
+                    refreshShortcutList();
+                    Toast.makeText(this, "Saved. Pin again to update "
+                            + "the home-screen icon.",
+                            Toast.LENGTH_LONG).show();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
     // ---------------------------------------------------------- Settings tab
 
     private LinearLayout buildSettingsTab() {
         LinearLayout root = tabColumn();
         root.addView(heading("⚙️ Settings", 20));
 
-        String version = "6.3.1";
+        String version = "6.4.0";
         try {
             version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception ignored) { }
@@ -1767,6 +2013,12 @@ public class MainActivity extends Activity {
         }
         if (urlBox != null) {
             urlBox.setVisibility(url ? View.VISIBLE : View.GONE);
+        }
+        if (shortcutBtn != null) {
+            shortcutBtn.setVisibility(url ? View.VISIBLE : View.GONE);
+        }
+        if (shortcutNote != null) {
+            shortcutNote.setVisibility(url ? View.VISIBLE : View.GONE);
         }
     }
 
