@@ -11,6 +11,7 @@ import android.content.ContentUris;
 import android.content.ContentValues;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.UriPermission;
 import android.content.pm.PackageInstaller;
 import android.database.Cursor;
 import android.graphics.Bitmap;
@@ -23,6 +24,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.text.Editable;
@@ -57,9 +59,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -82,6 +86,7 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_HTML = 42;
     private static final int REQ_WRITE_PERM = 77;
     private static final int REQ_APK_DELETE = 101;
+    private static final int REQ_PICK_SAVE_FOLDER = 102;
     private static final String INSTALL_ACTION = "com.sp.webos.INSTALL_RESULT";
 
     // Minimal pink-accent palette. PINK brand accent dono theme me same
@@ -96,6 +101,9 @@ public class MainActivity extends Activity {
     private static final String PREF_AUTO_SAVE_HTML = "auto_save_html";
     private static final String PREF_AUTO_SAVE_APK = "auto_save_apk";
     private static final String PREF_AUTO_SAVE_ICON = "auto_save_icon";
+    // v6.3: user ka chuna auto-save folder (SAF tree Uri); na ho to
+    // default Downloads/SP WEB OS.
+    private static final String PREF_SAVE_FOLDER_URI = "save_folder_uri";
     // Type (v5.3 se): choice prefs me yaad rehti hai aur har build me
     // assets/config.json bankar generated app me jaati hai.
     private static final String PREF_APP_TYPE = "app_type";
@@ -184,6 +192,9 @@ public class MainActivity extends Activity {
     private EditText apkSearch;
     private TextView apkHeader;
     private LinearLayout apkList;
+
+    // Settings: chuna hua auto-save folder dikhane wala text
+    private TextView saveFolderValue;
 
     // ---------------------------------------------------------- chhote helpers
 
@@ -390,6 +401,7 @@ public class MainActivity extends Activity {
         }
         if (idx == TAB_HTML) refreshHtmlList();
         if (idx == TAB_APK) refreshApkList();
+        if (idx == TAB_SETTINGS) refreshSaveFolderRow();
     }
 
     /** Ek tab ke content ka base column (padding ke saath). */
@@ -413,12 +425,12 @@ public class MainActivity extends Activity {
         title.setGravity(Gravity.CENTER_HORIZONTAL);
         root.addView(title);
 
-        TextView sub = bodyText("Single-file HTML → APK, seedha phone par. No PC, no server.");
+        TextView sub = bodyText("Single-file HTML → APK, right on your phone.");
         sub.setGravity(Gravity.CENTER_HORIZONTAL);
         root.addView(sub, lp(2));
 
         Button pickBtn = new Button(this);
-        pickBtn.setText("📄 HTML File Chuno");
+        pickBtn.setText("📄 Choose HTML File");
         stylePrimary(pickBtn);
         pickBtn.setOnClickListener(v -> {
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -430,7 +442,7 @@ public class MainActivity extends Activity {
         root.addView(pickBtn, lp(14));
 
         codeBox = new EditText(this);
-        codeBox.setHint("...ya yahan HTML code paste karo");
+        codeBox.setHint("...or paste HTML code here");
         codeBox.setMinLines(8);
         codeBox.setGravity(Gravity.TOP);
         codeBox.setTextSize(13);
@@ -438,7 +450,7 @@ public class MainActivity extends Activity {
         root.addView(codeBox, lp(10));
 
         nameBox = new EditText(this);
-        nameBox.setHint("App ka naam (optional) — khaali chhodo to HTML title / file naam se apne aap banega");
+        nameBox.setHint("App name (optional)");
         nameBox.setSingleLine(true);
         styleField(nameBox);
         root.addView(nameBox, lp(8));
@@ -483,7 +495,7 @@ public class MainActivity extends Activity {
         root.addView(typeRow, lp(6));
 
         urlBox = new EditText(this);
-        urlBox.setHint("Website ka URL — jaise https://example.com");
+        urlBox.setHint("Website URL — e.g. https://example.com");
         urlBox.setSingleLine(true);
         urlBox.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         styleField(urlBox);
@@ -494,19 +506,15 @@ public class MainActivity extends Activity {
         // naam/title/file-naam se package id set karna. Features
         // HAR generated app ke andar pehle se hote hain aur app ke
         // ⭐ star wale Control Panel se LIVE on/off hote hain.
-        root.addView(bodyText("🌟 Features har banaye hue app ke "
-                + "andar pehle se hote hain — app ke top-right '⭐' "
-                + "star wale Control Panel se LIVE on/off hote hain. "
-                + "Browser bar (back/forward/reload/address) bhi "
-                + "andar hi hai. Builder me kuch chunne ki zaroorat "
-                + "nahi hai."), lp(10));
+        root.addView(bodyText("⭐ Features are inside each built app — "
+                + "tap its ⭐ Control Panel to change them live."), lp(10));
 
         String savedType = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                 .getString(PREF_APP_TYPE, "html");
         selectType("url".equals(savedType) ? "url" : "html");
 
         Button iconBtn = new Button(this);
-        iconBtn.setText("🎨 App Icon Banao");
+        iconBtn.setText("🎨 Make App Icon");
         styleOutline(iconBtn);
         iconBtn.setOnClickListener(v -> openIconMaker());
         root.addView(iconBtn, lp(12));
@@ -526,20 +534,20 @@ public class MainActivity extends Activity {
         refreshIconPreview();
 
         Button buildBtn = new Button(this);
-        buildBtn.setText("🚀 APK Banao");
+        buildBtn.setText("🚀 Build APK");
         stylePrimary(buildBtn);
         buildBtn.setOnClickListener(v -> build());
         root.addView(buildBtn, lp(14));
 
         installBtn = new Button(this);
-        installBtn.setText("📲 Bana Hua APK Install Karo");
+        installBtn.setText("📲 Install Built APK");
         styleOutline(installBtn);
         installBtn.setEnabled(false);
         installBtn.setOnClickListener(v -> install());
         root.addView(installBtn, lp(8));
 
         status = new TextView(this);
-        status.setText("Taiyaar. HTML file chuno ya code paste karke APK banao.");
+        status.setText("Ready. Choose an HTML file or paste code, then build the APK.");
         status.setTextSize(13);
         status.setTextColor(DARK_TEXT);
         root.addView(status, lp(12));
@@ -551,19 +559,16 @@ public class MainActivity extends Activity {
 
     private LinearLayout buildSettingsTab() {
         LinearLayout root = tabColumn();
-        root.addView(heading("⚙️ Settings / Jankari", 20));
+        root.addView(heading("⚙️ Settings", 20));
 
-        String version = "5.3";
+        String version = "6.3.0";
         try {
             version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception ignored) { }
-        root.addView(bodyText("SP WEB OS  •  Version " + version
-                + "\nKaam: single-file HTML ko phone par hi APK banana — no PC, no server."), lp(8));
+        root.addView(bodyText("SP WEB OS  •  Version " + version), lp(8));
+        root.addView(bodyText("🌐 SP Browser is included as a second app icon."), lp(4));
 
         root.addView(heading("🌙 Dark Mode", 16), lp(16));
-        root.addView(bodyText(
-                "Raat ko ya kam roshni me dark mode aankhon ke liye asaan rehta hai. "
-                + "Pink rang dono theme me wahi rehta hai."), lp(6));
         Switch darkSwitch = new Switch(this);
         darkSwitch.setText(darkMode ? "Dark Mode: ON" : "Dark Mode: OFF");
         darkSwitch.setTextSize(15);
@@ -577,46 +582,39 @@ public class MainActivity extends Activity {
         });
         root.addView(darkSwitch, lp(4));
 
-        root.addView(heading("💾 Auto Save (Downloads)", 16), lp(16));
-        root.addView(bodyText(
-                "Har build ke baad files app ke andar NAHI, seedha "
-                + "'Downloads/SP WEB OS/<AppName>/' folder me save hoti hain. "
-                + "Kya-kya save ho, ye teen toggles tay karte hain (teenon default ON)."), lp(6));
+        root.addView(heading("💾 Auto Save", 16), lp(16));
         addSaveToggle(root, "Auto Save HTMLs", PREF_AUTO_SAVE_HTML);
-        addSaveToggle(root, "Auto Save Apks", PREF_AUTO_SAVE_APK);
+        addSaveToggle(root, "Auto Save APKs", PREF_AUTO_SAVE_APK);
         addSaveToggle(root, "Auto Save Icons", PREF_AUTO_SAVE_ICON);
+
+        root.addView(heading("📁 Auto-save folder", 15), lp(14));
+        saveFolderValue = bodyText("Downloads/SP WEB OS");
+        root.addView(saveFolderValue, lp(4));
+        refreshSaveFolderRow();
+        LinearLayout folderBtns = new LinearLayout(this);
+        folderBtns.setOrientation(LinearLayout.HORIZONTAL);
+        Button chooseBtn = new Button(this);
+        chooseBtn.setText("Choose");
+        styleSmall(chooseBtn);
+        chooseBtn.setTextColor(PINK_TEXT);
+        chooseBtn.setOnClickListener(v -> chooseSaveFolder());
+        folderBtns.addView(chooseBtn);
+        Button resetBtn = new Button(this);
+        resetBtn.setText("Reset");
+        styleSmall(resetBtn);
+        resetBtn.setOnClickListener(v -> resetSaveFolder());
+        LinearLayout.LayoutParams resetLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        resetLp.leftMargin = dp(8);
+        folderBtns.addView(resetBtn, resetLp);
+        root.addView(folderBtns, lp(6));
 
         Button featBtn = new Button(this);
         featBtn.setText("📋 All Features List");
         stylePrimary(featBtn);
         featBtn.setOnClickListener(v -> openFeaturesList());
         root.addView(featBtn, lp(16));
-
-        root.addView(heading("📖 Kaise istemaal karen", 16), lp(16));
-        root.addView(bodyText(
-                "1.  Home tab me HTML file chuno ya code paste karo.\n"
-                + "2.  App ka naam do (optional). Naam se alag Package ID banta hai, "
-                + "taaki kai apps ek saath phone par reh saken. Naam khaali ho to HTML ke "
-                + "<title> ya file ke naam se apne aap ban jata hai. Phir App Type "
-                + "(📄 HTML / 🌐 URL) chuno. Features ab yahan tick nahi hote — "
-                + "woh bane hue app ke andar ⭐ Control Panel se LIVE badalte "
-                + "hain.\n"
-                + "3.  Chaho to '🎨 App Icon Banao' se apna icon design karo — background "
-                + "colour, pattern aur icon par text tum khud chunte ho; purana bana icon 'Saved "
-                + "Icons' se bhi chun sakte ho.\n"
-                + "4.  '🚀 APK Banao' dabao. APK taiyaar hoga aur Auto Save toggles ke "
-                + "hisaab se Downloads me save hoga.\n"
-                + "5.  '📲 Install Karo' dabakar app install karo.\n\n"
-                + "📄 HTMLs tab — Downloads me save hue saare HTML: kholo (build ke liye load), "
-                + "naam badlo, ya delete karo.\n"
-                + "📦 APKs tab — bane hue saare APK: install, share ya delete karo."), lp(6));
-
-        root.addView(heading("📥 Downloads folder", 16), lp(16));
-        root.addView(bodyText(
-                "Har app ki files 'Downloads/SP WEB OS/<AppName>/' folder me milti hain — "
-                + "us app ki HTML, APK aur icon.png. App ke andar kuch save nahi hota, "
-                + "isliye builder uninstall ho jaye to bhi files tumhare paas rehti hain. "
-                + "HTMLs aur APKs tab wahi folders dikhate hain."), lp(6));
 
         Button helpBtn = new Button(this);
         helpBtn.setText("❓ Help Center");
@@ -625,13 +623,13 @@ public class MainActivity extends Activity {
         root.addView(helpBtn, lp(16));
 
         Button gotoApks = new Button(this);
-        gotoApks.setText("📦 Bane hue APK dekho");
+        gotoApks.setText("📦 View Built APKs");
         styleOutline(gotoApks);
         gotoApks.setOnClickListener(v -> showTab(TAB_APK));
         root.addView(gotoApks, lp(16));
 
         Button gotoHtmls = new Button(this);
-        gotoHtmls.setText("📄 Saved HTML dekho");
+        gotoHtmls.setText("📄 View Saved HTML");
         styleOutline(gotoHtmls);
         gotoHtmls.setOnClickListener(v -> showTab(TAB_HTML));
         root.addView(gotoHtmls, lp(8));
@@ -655,6 +653,171 @@ public class MainActivity extends Activity {
             sw.setText(label + ": " + (checked ? "ON" : "OFF"));
         });
         root.addView(sw, lp(2));
+    }
+
+    // ------------------------------------------------- auto-save folder (SAF)
+
+    /** Chuna hua auto-save folder (tree Uri), ya null = default
+     *  Downloads/SP WEB OS. Permission revoke ho gayi ho to pref saaf
+     *  karke null — har jagah default par fallback ho jata hai. */
+    private Uri chosenSaveFolderUri() {
+        try {
+            String saved = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .getString(PREF_SAVE_FOLDER_URI, null);
+            if (saved == null || saved.isEmpty()) return null;
+            Uri tree = Uri.parse(saved);
+            for (UriPermission perm : getContentResolver().getPersistedUriPermissions()) {
+                if (perm.getUri().equals(tree)
+                        && perm.isReadPermission() && perm.isWritePermission()) {
+                    return tree;
+                }
+            }
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                    .remove(PREF_SAVE_FOLDER_URI).apply();
+        } catch (Exception ignored) { }
+        return null;
+    }
+
+    /** Settings/status me dikhane wala folder naam. */
+    private String chosenSaveFolderLabel() {
+        Uri tree = chosenSaveFolderUri();
+        if (tree == null) return "Downloads/SP WEB OS";
+        Cursor c = null;
+        try {
+            Uri doc = DocumentsContract.buildDocumentUriUsingTree(tree,
+                    DocumentsContract.getTreeDocumentId(tree));
+            c = getContentResolver().query(doc,
+                    new String[]{DocumentsContract.Document.COLUMN_DISPLAY_NAME},
+                    null, null, null);
+            if (c != null && c.moveToFirst()) {
+                String name = c.getString(0);
+                if (name != null && !name.isEmpty()) return name;
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (c != null) c.close();
+        }
+        String seg = tree.getLastPathSegment();
+        return seg != null && !seg.isEmpty() ? seg : "Chosen folder";
+    }
+
+    private void refreshSaveFolderRow() {
+        if (saveFolderValue != null) saveFolderValue.setText(chosenSaveFolderLabel());
+    }
+
+    private void chooseSaveFolder() {
+        try {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                    | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+            startActivityForResult(i, REQ_PICK_SAVE_FOLDER);
+        } catch (Exception e) {
+            Toast.makeText(this, "Folder picker could not open: " + e.getMessage(),
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void resetSaveFolder() {
+        try {
+            String saved = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .getString(PREF_SAVE_FOLDER_URI, null);
+            if (saved != null) {
+                try {
+                    getContentResolver().releasePersistableUriPermission(Uri.parse(saved),
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                    | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                } catch (Exception ignored) { }
+            }
+        } catch (Exception ignored) { }
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                .remove(PREF_SAVE_FOLDER_URI).apply();
+        refreshSaveFolderRow();
+        Toast.makeText(this, "Auto-save folder: Downloads/SP WEB OS",
+                Toast.LENGTH_SHORT).show();
+    }
+
+    /** Chune hue folder ke andar ki ek file ka record (listing merge ke liye). */
+    private static class SafEntry {
+        String appName;   // sub-folder ka naam (khali = seedha chuna folder)
+        String fileName;
+        long size;
+        long modifiedMs;
+        Uri uri;          // document Uri (tree ke andar)
+    }
+
+    /** Chune hue folder ko scan karta hai: seedhi files + ek level ke
+     *  app sub-folders ki files. Folder na ho / permission na ho to
+     *  khaali list. Har jagah try/catch — tab kabhi crash nahi hota. */
+    private List<SafEntry> scanSafFolder() {
+        List<SafEntry> out = new ArrayList<>();
+        Uri tree = chosenSaveFolderUri();
+        if (tree == null) return out;
+        try {
+            collectSafChildren(tree, DocumentsContract.getTreeDocumentId(tree),
+                    "", out, true);
+        } catch (Exception ignored) { }
+        return out;
+    }
+
+    private void collectSafChildren(Uri tree, String parentDocId, String appName,
+                                    List<SafEntry> out, boolean topLevel) {
+        List<String[]> subDirs = new ArrayList<>();
+        Cursor c = null;
+        try {
+            Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(
+                    tree, parentDocId);
+            String[] proj = {
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE,
+                    DocumentsContract.Document.COLUMN_SIZE,
+                    DocumentsContract.Document.COLUMN_LAST_MODIFIED
+            };
+            c = getContentResolver().query(children, proj, null, null, null);
+            if (c != null) {
+                int idI = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID);
+                int nameI = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME);
+                int mimeI = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE);
+                int sizeI = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE);
+                int modI = c.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED);
+                while (c.moveToNext()) {
+                    try {
+                        String docId = idI >= 0 ? c.getString(idI) : null;
+                        String name = nameI >= 0 ? c.getString(nameI) : null;
+                        String mime = mimeI >= 0 ? c.getString(mimeI) : null;
+                        if (docId == null || name == null) continue;
+                        if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                            if (topLevel) subDirs.add(new String[]{docId, name});
+                        } else {
+                            SafEntry e = new SafEntry();
+                            e.appName = appName;
+                            e.fileName = name;
+                            e.size = sizeI >= 0 && !c.isNull(sizeI) ? c.getLong(sizeI) : 0;
+                            e.modifiedMs = modI >= 0 && !c.isNull(modI) ? c.getLong(modI) : 0;
+                            e.uri = DocumentsContract.buildDocumentUriUsingTree(tree, docId);
+                            out.add(e);
+                        }
+                    } catch (Exception ignored) { }
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (c != null) c.close();
+        }
+        for (String[] dir : subDirs) {
+            collectSafChildren(tree, dir[0], dir[1], out, false);
+        }
+    }
+
+    /** SAF document delete — fail ho to false (toast caller dikhata hai). */
+    private boolean deleteSafDocument(Uri uri) {
+        try {
+            return DocumentsContract.deleteDocument(getContentResolver(), uri);
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     // ---------------------------------------------------------- Help Center
@@ -692,7 +855,7 @@ public class MainActivity extends Activity {
         if (cm != null) {
             cm.setPrimaryClip(ClipData.newPlainText("SP WEB OS", text));
         }
-        Toast.makeText(this, "📋 Copy ho gaya ✓", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, "📋 Copied ✓", Toast.LENGTH_SHORT).show();
     }
 
     /** ❓ Help Center — apna alag full-screen page (Settings saaf rahe,
@@ -703,141 +866,83 @@ public class MainActivity extends Activity {
         col.setBackgroundColor(PAGE_BG);
 
         col.addView(heading("❓ Help Center", 20));
-        col.addView(bodyText("Aam sawalon ke jawab, kaam ke tips, aur AI bridge ka "
-                + "poora code format — sab ek jagah."), lp(6));
-
-        col.addView(heading("❓ आम सवाल (Q&A)", 17), lp(14));
-        helpQa(col, "Q1. App kaise banayein?",
-                "Home tab me HTML file chuno ya code paste karo → chaaho to app ka "
-                + "naam aur icon do → '🚀 APK Banao' dabao → '📲 Install Karo' se "
-                + "install karo. Bas, app taiyaar!");
-        helpQa(col, "Q2. Apna icon kaise lagayein?",
-                "'🎨 App Icon Banao' dabao → poori screen par icon page "
-                + "khulega → background rang, pattern (13 patterns hain) "
-                + "aur chaaho to icon par text bhi likho → '✅ यह icon इस्तेमाल करो' dabao → '⬅ वापस' dabakar "
-                + "Home par aao → phir APK banao. Wahi design launcher par "
-                + "icon banega. Purana bana hua icon lagana ho to icon page "
-                + "ke neeche '🖼️ Saved Icons से चुनो' dabao.");
-        helpQa(col, "Q3. App Type kya hai? Features ab kahan gaye?",
-                "Do Type hain: 📄 HTML App (single-file HTML se app) aur 🌐 URL "
-                + "App (website ke URL se app). FEATURES builder me "
-                + "tick NAHI hote — Night Mode, Full Screen, Ad Block, "
-                + "Gestures, BG Play, PiP, Desktop Mode, Browser Bar, "
-                + "History — ye sab har generated app ke ANDAR "
-                + "top-right kone wale bade '⭐' star ko dabane par "
-                + "khulne wale Control Panel se LIVE on/off hote hain, "
-                + "aur app ki apni memory me save rehte hain. Builder "
-                + "sirf do kaam karta hai: HTML ya URL se APK banana, "
-                + "aur app ke naam / HTML title / file naam ke aadhar "
-                + "par Package ID set karna.");
-        helpQa(col, "Q4. Files kahan save hoti hain? App ke andar kuch kyun nahi?",
-                "v5.1 ki policy: builder app apne andar kuch save NAHI karta. Har "
-                + "app ki files Downloads/SP WEB OS/<AppName>/ folder me milti "
-                + "hain — <AppName>.apk, <AppName>.html aur icon.png. Builder "
-                + "uninstall ho jaye to bhi files tumhare paas rehti hain.");
-        helpQa(col, "Q5. Auto Save toggles kya karte hain?",
-                "Settings ke teen toggles — Auto Save HTMLs / Apks / Icons "
-                + "— tay karte hain Downloads me kya-kya save ho. Teenon "
-                + "default ON hain. Koi OFF ho to woh file Downloads me "
-                + "save nahi hogi (APK phir bhi banta hai, Install bhi "
-                + "hota hai).");
-        helpQa(col, "Q6. Ek saath kai files (jaise gaane) select nahi ho rahe?",
-                "Ye Android file picker ka tareeka hai: pehli file par LONG-PRESS "
-                + "karo, phir baaki files tap karke select karo. SP WEB OS ke apps "
-                + "me <input type=\"file\" multiple> ka support pehle se hai.");
-        helpQa(col, "Q7. Bana hua APK share kaise karoon?",
-                "📦 APKs tab kholo → app ke saamne '↗ Share' dabao → WhatsApp ya "
-                + "koi chat app chuno. Ya Files app se Downloads/SP WEB OS folder "
-                + "me jaakar wahan se share karo.");
-        helpQa(col, "Q8. Purane app ko update kaise karoon — data udta to nahi?",
-                "Usi naam se dobara APK banao aur install karo. Package ID aur "
-                + "signing key hamesha wahi rehte hain, isliye naya version purane "
-                + "ke upar update ki tarah chadhta hai — data safe rehta hai.");
-        helpQa(col, "Q9. Web app me notification / reminder kaam nahi kar raha?",
-                "Browser wala Notification API is shell me nahi chalta — SpWebOS "
-                + "bridge istemaal karo: SpWebOS.notify(...) turant ke liye aur "
-                + "SpWebOS.scheduleNotify(seconds, ...) baad ke liye. Poora code "
-                + "format neeche 'AI Bridge' section me hai.");
-        helpQa(col, "Q10. Dark mode kaise on karoon?",
-                "⚙️ Settings tab → '🌙 Dark Mode' switch ON karo. Poora app dark "
-                + "theme me badal jayega, pink rang waisa hi rahega.");
-        helpQa(col, "Q11. 🚫 Ad Block kaise kaam karta hai?",
-                "Kisi bhi app (HTML ya URL) me panel ka Ad Block ON ho to "
-                + "networks (jaise DoubleClick, PopAds, Taboola, Adsterra…) "
-                + "ki requests rok di jati hain — page saaf, halka aur tez "
-                + "banta hai. Blocked requests ko khaali-but-valid jawab "
-                + "milta hai aur video ki asal stream (googlevideo) kabhi "
-                + "nahi roki jati, isliye player atakta nahi. Kabhi koi site "
-                + "ajeeb behave kare to usi app ke panel se Ad Block OFF "
-                + "kar do — dobara APK banane ki zaroorat nahi.");
-        helpQa(col, "Q12. 🌐 Browser Bar aur downloads kaise chalte hain?",
-                "Har generated app me upar browser bar hai — ◀ peeche, "
-                + "▶ aage, ↻ reload (load hote samay ✖ stop), aur "
-                + "address/search box jisme URL ya search shabd likhkar "
-                + "Go dabao. URL apps me bar pehle se dikhti hai; HTML "
-                + "apps me ⭐ panel ke '🌐 Browser Bar' toggle se chalu "
-                + "karo. Downloads bhi browser jaise hain: http/https, "
-                + "blob aur data — teeno type ki files Downloads folder "
-                + "me save hoti hain, aur na ho paye to wajah saaf "
-                + "dikhti hai. Page load fail ho to Retry wala error "
-                + "page aata hai, band gali nahi.");
-        helpQa(col, "Q13. 🔒 App Lock kya hai?",
-                "Har generated app ke ⭐ panel me '🔒 App Lock' button "
-                + "hai. ON karne par 4–6 ankon ka PIN banana padta hai "
-                + "(PIN sirf hash bankar save hota hai, asli PIN kabhi "
-                + "nahi). Lock ON ho to app khulne par, aur background "
-                + "se wapas aane par (10 second ki grace ke baad), PIN "
-                + "mangta hai — bina sahi PIN ke page ka kuch nahi "
-                + "dikhta. Lock band karna ya PIN badalna ho to pehle "
-                + "current PIN likhna padta hai. PIN bhool jaye to use "
-                + "todne ka koi tareeka nahi — app dobara banana "
-                + "padega.");
+        col.addView(heading("❓ Q&A", 17), lp(14));
+        helpQa(col, "Q1. How do I build an app?",
+                "Home tab: choose an HTML file or paste code → optional name "
+                + "and icon → '🚀 Build APK' → '📲 Install'.");
+        helpQa(col, "Q2. How do I set my own icon?",
+                "'🎨 Make App Icon' → design it → '✅ Use this icon' → "
+                + "'⬅ Back' → build. Earlier icons: '🖼️ Saved Icons' on the icon page.");
+        helpQa(col, "Q3. App Type and features?",
+                "📄 HTML App builds from a file, 🌐 URL App from a website. "
+                + "Features (Night Mode, Ad Block, App Lock…) live inside each "
+                + "built app — tap its ⭐ Control Panel to change them live.");
+        helpQa(col, "Q4. Where are files saved?",
+                "In the auto-save folder (default Downloads/SP WEB OS), one "
+                + "subfolder per app: <AppName>.apk, <AppName>.html, icon.png. "
+                + "Change the folder in Settings → Auto-save folder.");
+        helpQa(col, "Q5. What do the Auto Save toggles do?",
+                "They choose which files are saved after a build. All ON by default.");
+        helpQa(col, "Q6. Selecting multiple files?",
+                "In the Android picker, long-press the first file, then tap the rest.");
+        helpQa(col, "Q7. How do I share a built APK?",
+                "📦 APKs tab → '↗ Share' next to the app.");
+        helpQa(col, "Q8. How do I update an app?",
+                "Build again with the same name and install — it updates in "
+                + "place and data stays.");
+        helpQa(col, "Q9. Notifications not working?",
+                "Use the SpWebOS bridge (below), not the web Notification API.");
+        helpQa(col, "Q10. Dark mode?",
+                "⚙️ Settings → '🌙 Dark Mode'.");
+        helpQa(col, "Q11. 🚫 Ad Block?",
+                "Turn it on in a built app's ⭐ panel. If a site misbehaves, "
+                + "turn it OFF there — no rebuild needed.");
+        helpQa(col, "Q12. 🌐 Browser bar and downloads?",
+                "Built apps have back / forward / reload and an address box. "
+                + "Downloads (http, blob, data) save to the Downloads folder.");
+        helpQa(col, "Q13. 🔒 App Lock?",
+                "⭐ panel → '🔒 App Lock' with a 4–6 digit PIN (stored hashed "
+                + "only). A forgotten PIN cannot be recovered — rebuild the app.");
+        helpQa(col, "Q14. SP Browser?",
+                "SP Browser is included as a second app icon.");
 
         col.addView(heading("💡 Tips", 17), lp(18));
         col.addView(bodyText(
-                "💡 App ka naam hamesha do — naam se alag Package ID banta hai. "
-                + "Bina naam wale apps ek-doosre ko replace kar dete hain.\n"
-                + "💡 Ek hi naam = update. Purani app par naya version chadh jata "
-                + "hai, data nahi udta.\n"
-                + "💡 Icon me saaf pattern aur tez rang sabse achha dikhta hai — purana design 'Saved Icons' se dobara bhi lag sakta hai.\n"
-                + "💡 Icon par app ka chhota naam ya pehla akshar likhne se "
-                + "launcher par pehchan aasan ho jati hai.\n"
-                + "💡 Badi HTML file ho to code paste ki jagah 'HTML File Chuno' "
-                + "istemaal karo — zyada reliable hai.\n"
-                + "💡 APK share karne se pehle ek baar khud install karke test "
-                + "kar lo."), lp(6));
+                "💡 Always give an app name — it sets a separate Package ID.\n"
+                + "💡 Same name = update in place, data stays.\n"
+                + "💡 For large HTML, choose the file instead of pasting code.\n"
+                + "💡 Test an APK yourself before sharing it."), lp(6));
 
         col.addView(heading("🤖 AI Bridge — Code Format", 17), lp(18));
         col.addView(bodyText(
-                "Bane hue apps ke andar web page ko ek khaas bridge milta hai: "
-                + "window.SpWebOS. Isi se notifications aur reminders bante hain. "
-                + "Neeche ke formats copy karke apni web app me lagao — ya AI ko "
-                + "de do, woh tumhare liye code likh dega."), lp(6));
+                "Built apps expose window.SpWebOS to the web page for "
+                + "notifications and reminders. Copy these formats into your "
+                + "web app, or give them to an AI."), lp(6));
 
-        col.addView(heading("1) Bridge hai ya nahi — check", 14), lp(12));
+        col.addView(heading("1) Check the bridge", 14), lp(12));
         helpCodeBlock(col,
                 "if (window.SpWebOS) {\n"
-                + "  // SP WEB OS ke andar ho — bridge taiyaar hai\n"
+                + "  // running inside SP WEB OS — bridge ready\n"
                 + "}");
-        col.addView(heading("2) Turant notification", 14), lp(12));
+        col.addView(heading("2) Instant notification", 14), lp(12));
         helpCodeBlock(col,
-                "SpWebOS.notify(\"Padhai ka time\", \"Polity ke notes revise karo!\");");
-        col.addView(heading("3) Baad me notification (reminder)", 14), lp(12));
-        col.addView(bodyText("Pehla number = kitne SECOND baad. App band ho tab "
-                + "bhi notification aayega. (1 ghanta = 3600, 1 din = 86400)"), lp(3));
+                "SpWebOS.notify(\"Study time\", \"Revise your notes!\");");
+        col.addView(heading("3) Scheduled notification (reminder)", 14), lp(12));
+        col.addView(bodyText("First number = SECONDS from now. It fires even when the app "
+                + "is closed. (1 hour = 3600, 1 day = 86400)"), lp(3));
         helpCodeBlock(col,
-                "SpWebOS.scheduleNotify(3600, \"Reminder\", \"Ek ghanta ho gaya!\");");
-        col.addView(heading("4) App ko background me zinda rakho", 14), lp(12));
+                "SpWebOS.scheduleNotify(3600, \"Reminder\", \"One hour is up!\");");
+        col.addView(heading("4) Keep the app alive in the background", 14), lp(12));
         helpCodeBlock(col,
-                "SpWebOS.keepAlive(true);   // band karne ke liye: false");
-        col.addView(heading("5) Chhota toast message", 14), lp(12));
+                "SpWebOS.keepAlive(true);   // false to stop");
+        col.addView(heading("5) Small toast message", 14), lp(12));
         helpCodeBlock(col,
-                "SpWebOS.toast(\"Save ho gaya!\");");
+                "SpWebOS.toast(\"Saved!\");");
 
-        col.addView(heading("📋 AI ko dene wala poora instruction", 14), lp(14));
-        col.addView(bodyText("Ye paragraph copy karke kisi bhi AI (ChatGPT, "
-                + "Gemini, Muse…) ko apni maang ke saath de do — woh bridge wala "
-                + "sahi code likhega:"), lp(3));
+        col.addView(heading("📋 Full instruction for an AI", 14), lp(14));
+        col.addView(bodyText("Copy this paragraph to any AI (ChatGPT, "
+                + "Gemini, Muse…) with your request — it will write "
+                + "correct bridge code:"), lp(3));
         helpCodeBlock(col,
                 "This web app will run inside SP WEB OS, an Android WebView shell. "
                 + "For notifications and reminders do NOT use the web Notification "
@@ -851,7 +956,7 @@ public class MainActivity extends Activity {
                 + "background; `SpWebOS.toast(text)` shows a small toast.");
 
         Button closeBtn = new Button(this);
-        closeBtn.setText("Band Karo");
+        closeBtn.setText("Close");
         stylePrimary(closeBtn);
         closeBtn.setOnClickListener(v -> dialog.dismiss());
         col.addView(closeBtn, lp(20));
@@ -877,7 +982,7 @@ public class MainActivity extends Activity {
         root.addView(htmlHeader);
 
         htmlSearch = new EditText(this);
-        htmlSearch.setHint("🔍 Naam se khojo...");
+        htmlSearch.setHint("🔍 Search by name...");
         htmlSearch.setSingleLine(true);
         styleField(htmlSearch);
         root.addView(htmlSearch, lp(10));
@@ -901,8 +1006,9 @@ public class MainActivity extends Activity {
         String fileName;  // display name (.html ke saath)
         long size;
         long modifiedMs;
-        Uri uri;          // API 29+ MediaStore
+        Uri uri;          // API 29+ MediaStore, ya SAF document
         File local;       // API 26-28 direct file
+        boolean saf;      // chune hue auto-save folder se aaya hai
     }
 
     /** Downloads ke app-folders se saari .html files ikatthi karta hai.
@@ -955,6 +1061,29 @@ public class MainActivity extends Activity {
                 collectDownloadFiles(base, "", ".html", out, null);
             } catch (Exception ignored) { }
         }
+        // Chune hue auto-save folder (SAF) ke HTML merge karo —
+        // duplicate (app + naam + size) dobara nahi aata.
+        try {
+            Set<String> seen = new HashSet<>();
+            for (HtmlItem it : out) {
+                seen.add((it.appName + "|" + it.fileName + "|" + it.size)
+                        .toLowerCase(Locale.ROOT));
+            }
+            for (SafEntry e : scanSafFolder()) {
+                if (!e.fileName.toLowerCase(Locale.ROOT).endsWith(".html")) continue;
+                String key = (e.appName + "|" + e.fileName + "|" + e.size)
+                        .toLowerCase(Locale.ROOT);
+                if (!seen.add(key)) continue;
+                HtmlItem it = new HtmlItem();
+                it.appName = e.appName;
+                it.fileName = e.fileName;
+                it.size = e.size;
+                it.modifiedMs = e.modifiedMs;
+                it.uri = e.uri;
+                it.saf = true;
+                out.add(it);
+            }
+        } catch (Exception ignored) { }
         out.sort((a, b) -> Long.compare(b.modifiedMs, a.modifiedMs));
         return out;
     }
@@ -1022,8 +1151,8 @@ public class MainActivity extends Activity {
         }
         if (shown.isEmpty()) {
             TextView empty = bodyText(all.isEmpty()
-                    ? "Abhi Downloads me koi HTML save nahi hai.\nAPK banao — 'Auto Save HTMLs' ON ho to HTML Downloads/SP WEB OS/<AppName>/ me save hoga."
-                    : "Is naam se koi HTML nahi mila. Kuch aur khoj kar dekho.");
+                    ? "No saved HTML yet."
+                    : "No HTML matches your search.");
             htmlList.addView(empty, lp(10));
         } else {
             for (HtmlItem it : shown) htmlList.addView(htmlDownloadRow(it), lp(8));
@@ -1036,10 +1165,8 @@ public class MainActivity extends Activity {
             File[] legacy = libraryDir().listFiles((d, n) -> n.endsWith(".html"));
             if (legacy != null && legacy.length > 0) {
                 Arrays.sort(legacy, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
-                htmlList.addView(heading("🗄️ पुरानी Library (app के अंदर)", 15), lp(18));
-                htmlList.addView(bodyText(
-                        "Ye files purane versions me app ke andar save hui thi. "
-                        + "Use ya Delete kar sakte ho."), lp(4));
+                htmlList.addView(heading("🗄️ Old Library (in-app)", 15), lp(18));
+                htmlList.addView(bodyText("From older versions."), lp(4));
                 for (File f : legacy) htmlList.addView(legacyRow(f), lp(8));
             }
         }
@@ -1068,7 +1195,7 @@ public class MainActivity extends Activity {
         LinearLayout btns = new LinearLayout(this);
         btns.setOrientation(LinearLayout.HORIZONTAL);
         Button use = new Button(this);
-        use.setText("▶ खोलो / Use");
+        use.setText("▶ Use");
         styleSmall(use);
         use.setTextColor(PINK_TEXT);
         use.setOnClickListener(v -> useDownloadHtml(it));
@@ -1100,7 +1227,7 @@ public class MainActivity extends Activity {
             byte[] bytes;
             if (it.uri != null) {
                 try (InputStream in = getContentResolver().openInputStream(it.uri)) {
-                    if (in == null) throw new Exception("file khul nahi payi");
+                    if (in == null) throw new Exception("could not open file");
                     ByteArrayOutputStream baos = new ByteArrayOutputStream();
                     byte[] buf = new byte[8192];
                     int n;
@@ -1120,11 +1247,11 @@ public class MainActivity extends Activity {
             pickedName = it.fileName;
             codeBox.setText("");
             updatePackagePreview();
-            setStatus("Downloads se load ho gaya: " + it.fileName + " (" + bytes.length
-                    + " bytes)\nAb naam dekar (ya bina naam) 'APK Banao' dabao.");
+            setStatus("Loaded: " + it.fileName + " (" + bytes.length
+                    + " bytes)\nNow tap 'Build APK'.");
             showTab(TAB_HOME);
         } catch (Exception e) {
-            Toast.makeText(this, "File padhne me dikkat: " + e.getMessage(),
+            Toast.makeText(this, "Could not read file: " + e.getMessage(),
                     Toast.LENGTH_LONG).show();
         }
     }
@@ -1142,49 +1269,59 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         new AlertDialog.Builder(this)
-                .setTitle("✏️ HTML ka naam badlo")
+                .setTitle("✏️ Rename HTML")
                 .setView(wrap)
                 .setPositiveButton("Save", (dialog, which) -> {
                     String typed = input.getText().toString().trim()
                             .replaceAll("(?i)\\.html$", "")
                             .replaceAll("[\\\\/:*?\"<>|]+", "_");
                     if (typed.isEmpty()) {
-                        Toast.makeText(this, "Naam khaali nahi ho sakta", Toast.LENGTH_LONG).show();
+                        Toast.makeText(this, "Name cannot be empty", Toast.LENGTH_LONG).show();
                         return;
                     }
                     if (typed.length() > 60) typed = typed.substring(0, 60);
                     String newName = typed + ".html";
                     if (newName.equals(it.fileName)) return;
-                    if (it.uri != null) {
+                    if (it.saf && it.uri != null) {
+                        try {
+                            Uri renamed = DocumentsContract.renameDocument(
+                                    getContentResolver(), it.uri, newName);
+                            Toast.makeText(this, renamed != null ? "Renamed ✓"
+                                    : "Rename failed", Toast.LENGTH_LONG).show();
+                        } catch (Exception e) {
+                            Toast.makeText(this, "Rename failed: " + e.getMessage(),
+                                    Toast.LENGTH_LONG).show();
+                        }
+                    } else if (it.uri != null) {
                         // MediaStore: DISPLAY_NAME badalna hi rename hai.
                         try {
                             ContentValues cv = new ContentValues();
                             cv.put(MediaStore.Downloads.DISPLAY_NAME, newName);
                             int rows = getContentResolver().update(it.uri, cv, null, null);
-                            Toast.makeText(this, rows > 0 ? "Naam badal gaya ✓"
-                                    : "Rename nahi ho paya", Toast.LENGTH_LONG).show();
+                            Toast.makeText(this, rows > 0 ? "Renamed ✓"
+                                    : "Rename failed", Toast.LENGTH_LONG).show();
                         } catch (RecoverableSecurityException e) {
                             try {
                                 startIntentSenderForResult(
                                         e.getUserAction().getActionIntent().getIntentSender(),
                                         REQ_APK_DELETE, null, 0, 0, 0);
                             } catch (Exception e2) {
-                                Toast.makeText(this, "Rename ke liye Files app use karo",
+                                Toast.makeText(this, "Use the Files app to rename",
                                         Toast.LENGTH_LONG).show();
                             }
                         } catch (Exception e) {
-                            Toast.makeText(this, "Rename nahi ho paya: " + e.getMessage(),
+                            Toast.makeText(this, "Rename failed: " + e.getMessage(),
                                     Toast.LENGTH_LONG).show();
                         }
                     } else if (it.local != null) {
                         File dest = new File(it.local.getParentFile(), newName);
                         if (dest.exists()) {
-                            Toast.makeText(this, "Is naam ki file pehle se hai",
+                            Toast.makeText(this, "A file with this name already exists",
                                     Toast.LENGTH_LONG).show();
                             return;
                         }
                         Toast.makeText(this, it.local.renameTo(dest)
-                                ? "Naam badal gaya ✓" : "Rename nahi ho paya",
+                                ? "Renamed ✓" : "Rename failed",
                                 Toast.LENGTH_LONG).show();
                     }
                     refreshHtmlList();
@@ -1195,15 +1332,18 @@ public class MainActivity extends Activity {
 
     private void confirmDeleteDownloadHtml(final HtmlItem it) {
         new AlertDialog.Builder(this)
-                .setTitle("🗑️ Delete karo?")
-                .setMessage(it.fileName + "\nYe HTML Downloads/SP WEB OS folder se hat jayega. "
-                        + "Bana hua APK safe rahega.")
+                .setTitle("🗑️ Delete?")
+                .setMessage(it.fileName + "\nThis removes the HTML file. The built APK stays.")
                 .setPositiveButton("Delete", (dialog, which) -> {
-                    if (it.uri != null) {
+                    if (it.saf && it.uri != null) {
+                        Toast.makeText(this, deleteSafDocument(it.uri)
+                                ? "Deleted 🗑️" : "Delete failed",
+                                Toast.LENGTH_LONG).show();
+                    } else if (it.uri != null) {
                         try {
                             int rows = getContentResolver().delete(it.uri, null, null);
-                            Toast.makeText(this, rows > 0 ? "Delete ho gaya 🗑️"
-                                    : "Delete nahi hua — Files app se try karo",
+                            Toast.makeText(this, rows > 0 ? "Deleted 🗑️"
+                                    : "Delete failed — try the Files app",
                                     Toast.LENGTH_LONG).show();
                         } catch (RecoverableSecurityException e) {
                             try {
@@ -1211,20 +1351,20 @@ public class MainActivity extends Activity {
                                         e.getUserAction().getActionIntent().getIntentSender(),
                                         REQ_APK_DELETE, null, 0, 0, 0);
                             } catch (Exception e2) {
-                                Toast.makeText(this, "Delete ke liye Files app use karo",
+                                Toast.makeText(this, "Use the Files app to delete",
                                         Toast.LENGTH_LONG).show();
                             }
                         } catch (SecurityException e) {
-                            Toast.makeText(this, "Delete nahi ho paya — Files app se delete karo",
+                            Toast.makeText(this, "Delete failed — use the Files app",
                                     Toast.LENGTH_LONG).show();
                         } catch (Exception e) {
-                            Toast.makeText(this, "Delete nahi ho paya: " + e.getMessage(),
+                            Toast.makeText(this, "Delete failed: " + e.getMessage(),
                                     Toast.LENGTH_LONG).show();
                         }
                     } else if (it.local != null) {
                         //noinspection ResultOfMethodCallIgnored
                         boolean ok = it.local.delete();
-                        Toast.makeText(this, ok ? "Delete ho gaya 🗑️" : "Delete nahi ho paya",
+                        Toast.makeText(this, ok ? "Deleted 🗑️" : "Delete failed",
                                 Toast.LENGTH_SHORT).show();
                     }
                     refreshHtmlList();
@@ -1257,7 +1397,7 @@ public class MainActivity extends Activity {
         LinearLayout btns = new LinearLayout(this);
         btns.setOrientation(LinearLayout.HORIZONTAL);
         Button use = new Button(this);
-        use.setText("▶ खोलो / Use");
+        use.setText("▶ Use");
         styleSmall(use);
         use.setTextColor(PINK_TEXT);
         use.setOnClickListener(v -> {
@@ -1284,13 +1424,13 @@ public class MainActivity extends Activity {
     private void confirmDeleteHtml(final File f) {
         String pretty = fileBaseName(f.getName());
         new AlertDialog.Builder(this)
-                .setTitle("🗑️ Delete karo?")
+                .setTitle("🗑️ Delete?")
                 .setMessage((pretty != null ? pretty : f.getName())
-                        + "\nYe HTML library se hat jayega. Bana hua APK safe rahega.")
+                        + "\nThis removes the HTML from the library. The built APK stays.")
                 .setPositiveButton("Delete", (dialog, which) -> {
                     //noinspection ResultOfMethodCallIgnored
                     boolean ok = f.delete();
-                    Toast.makeText(this, ok ? "Delete ho gaya 🗑️" : "Delete nahi ho paya",
+                    Toast.makeText(this, ok ? "Deleted 🗑️" : "Delete failed",
                             Toast.LENGTH_SHORT).show();
                     refreshHtmlList();
                 })
@@ -1306,17 +1446,18 @@ public class MainActivity extends Activity {
         String label;
         long size;
         long modifiedMs;
-        Uri uri;      // MediaStore (Downloads) items ke liye
+        Uri uri;      // MediaStore (Downloads) ya SAF document
         File local;   // purane Android par Downloads ki direct file
+        boolean saf;  // chune hue auto-save folder se aaya hai
     }
 
     private LinearLayout buildApkTab() {
         LinearLayout root = tabColumn();
-        apkHeader = heading("📦 Bane hue APK", 18);
+        apkHeader = heading("📦 Built APKs", 18);
         root.addView(apkHeader);
 
         apkSearch = new EditText(this);
-        apkSearch.setHint("🔍 App ke naam se khojo...");
+        apkSearch.setHint("🔍 Search by app name...");
         apkSearch.setSingleLine(true);
         styleField(apkSearch);
         root.addView(apkSearch, lp(10));
@@ -1390,6 +1531,27 @@ public class MainActivity extends Activity {
         }
         downloads.sort((a, b) -> Long.compare(b.modifiedMs, a.modifiedMs));
         out.addAll(downloads);
+        // Chune hue auto-save folder (SAF) ke APK merge karo —
+        // duplicate (naam + size) dobara nahi aata.
+        try {
+            Set<String> seen = new HashSet<>();
+            for (ApkItem it : out) {
+                seen.add((it.label + "|" + it.size).toLowerCase(Locale.ROOT));
+            }
+            for (SafEntry e : scanSafFolder()) {
+                if (!e.fileName.toLowerCase(Locale.ROOT).endsWith(".apk")) continue;
+                String key = (e.fileName + "|" + e.size).toLowerCase(Locale.ROOT);
+                if (!seen.add(key)) continue;
+                ApkItem it = new ApkItem();
+                it.label = e.fileName;
+                it.size = e.size;
+                it.modifiedMs = e.modifiedMs;
+                it.uri = e.uri;
+                it.saf = true;
+                out.add(it);
+            }
+        } catch (Exception ignored) { }
+        out.sort((a, b) -> Long.compare(b.modifiedMs, a.modifiedMs));
         return out;
     }
 
@@ -1403,7 +1565,7 @@ public class MainActivity extends Activity {
         }
         long total = 0;
         for (ApkItem it : all) total += it.size;
-        apkHeader.setText("📦 Bane hue APK — " + all.size() + " apps • " + fmtSize(total));
+        apkHeader.setText("📦 Built APKs — " + all.size() + " apps • " + fmtSize(total));
 
         String q = apkSearch.getText().toString().trim().toLowerCase(Locale.ROOT);
         apkList.removeAllViews();
@@ -1414,8 +1576,8 @@ public class MainActivity extends Activity {
         }
         if (shown.isEmpty()) {
             TextView empty = bodyText(all.isEmpty()
-                    ? "Abhi koi APK nahi bana.\nHome tab se pehla APK banao — bane hue APK yahan dikhenge, aur Downloads/SP WEB OS folder me bhi milenge."
-                    : "Is naam ka koi APK nahi mila. Kuch aur khoj kar dekho.");
+                    ? "No APKs built yet."
+                    : "No APK matches your search.");
             apkList.addView(empty, lp(10));
             return;
         }
@@ -1437,7 +1599,7 @@ public class MainActivity extends Activity {
 
         TextView meta = new TextView(this);
         meta.setText(fmtSize(it.size) + " • " + fmtDate(it.modifiedMs)
-                + " • Downloads/SP WEB OS");
+                + (it.saf ? " • Auto-save folder" : " • Downloads/SP WEB OS"));
         meta.setTextSize(12);
         meta.setTextColor(GREY_TEXT);
         row.addView(meta);
@@ -1484,7 +1646,7 @@ public class MainActivity extends Activity {
                 i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                 startActivity(i);
             } catch (Exception e) {
-                Toast.makeText(this, "Install khul nahi paya: " + e.getMessage(),
+                Toast.makeText(this, "Could not open installer: " + e.getMessage(),
                         Toast.LENGTH_LONG).show();
             }
         } else if (it.local != null) {
@@ -1503,31 +1665,34 @@ public class MainActivity extends Activity {
             i.setType("application/vnd.android.package-archive");
             i.putExtra(Intent.EXTRA_STREAM, it.uri);
             i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            startActivity(Intent.createChooser(i, "APK share karo"));
+            startActivity(Intent.createChooser(i, "Share APK"));
         } catch (Exception e) {
-            Toast.makeText(this, "Share nahi ho paya: " + e.getMessage(),
+            Toast.makeText(this, "Share failed: " + e.getMessage(),
                     Toast.LENGTH_LONG).show();
         }
     }
 
     private void confirmDeleteApk(final ApkItem it) {
         new AlertDialog.Builder(this)
-                .setTitle("🗑️ Delete karo?")
-                .setMessage(it.label + "\nYe APK Downloads/SP WEB OS folder se "
-                        + "hat jayega. Install hua app safe rahega.")
+                .setTitle("🗑️ Delete?")
+                .setMessage(it.label + "\nThis removes the APK file. The installed app stays.")
                 .setPositiveButton("Delete", (dialog, which) -> deleteApk(it))
                 .setNegativeButton("Cancel", null)
                 .show();
     }
 
     private void deleteApk(final ApkItem it) {
-        if (it.uri != null) {
+        if (it.saf && it.uri != null) {
+            Toast.makeText(this, deleteSafDocument(it.uri)
+                    ? "Deleted 🗑️" : "Delete failed", Toast.LENGTH_LONG).show();
+            refreshApkList();
+        } else if (it.uri != null) {
             // MediaStore (Android 10+): dusri app ki file delete karne par
             // system khud permission dialog dikha sakta hai.
             try {
                 int rows = getContentResolver().delete(it.uri, null, null);
-                Toast.makeText(this, rows > 0 ? "Delete ho gaya 🗑️"
-                        : "Delete nahi hua — Files app se try karo", Toast.LENGTH_LONG).show();
+                Toast.makeText(this, rows > 0 ? "Deleted 🗑️"
+                        : "Delete failed — try the Files app", Toast.LENGTH_LONG).show();
                 refreshApkList();
             } catch (RecoverableSecurityException e) {
                 try {
@@ -1535,14 +1700,14 @@ public class MainActivity extends Activity {
                             e.getUserAction().getActionIntent().getIntentSender(),
                             REQ_APK_DELETE, null, 0, 0, 0);
                 } catch (Exception e2) {
-                    Toast.makeText(this, "Delete ke liye Files app use karo",
+                    Toast.makeText(this, "Use the Files app to delete",
                             Toast.LENGTH_LONG).show();
                 }
             } catch (SecurityException e) {
-                Toast.makeText(this, "Delete nahi ho paya — Files app se delete karo",
+                Toast.makeText(this, "Delete failed — use the Files app",
                         Toast.LENGTH_LONG).show();
             } catch (Exception e) {
-                Toast.makeText(this, "Delete nahi ho paya: " + e.getMessage(),
+                Toast.makeText(this, "Delete failed: " + e.getMessage(),
                         Toast.LENGTH_LONG).show();
             }
         } else if (it.local != null) {
@@ -1552,7 +1717,7 @@ public class MainActivity extends Activity {
                 builtApk = null;
                 installBtn.setEnabled(false);
             }
-            Toast.makeText(this, ok ? "Delete ho gaya 🗑️" : "Delete nahi ho paya",
+            Toast.makeText(this, ok ? "Deleted 🗑️" : "Delete failed",
                     Toast.LENGTH_SHORT).show();
             refreshApkList();
         }
@@ -1623,7 +1788,7 @@ public class MainActivity extends Activity {
         header.setBackgroundColor(CARD_BG);
         header.setPadding(dp(8), dp(8), dp(14), dp(8));
         Button back = new Button(this);
-        back.setText("⬅ वापस");
+        back.setText("⬅ Back");
         styleSmall(back);
         back.setOnClickListener(v -> closeOverlayPage());
         header.addView(back);
@@ -1673,32 +1838,27 @@ public class MainActivity extends Activity {
     private void openFeaturesList() {
         LinearLayout col = openPage("📋 All Features List", null);
 
-        col.addView(heading("1) 🛠️ Builder क्या करता है — सिर्फ़ 2 काम", 16), lp(4));
+        col.addView(heading("1) 🛠️ Builder — 2 jobs", 16), lp(4));
         col.addView(bodyText(
-                "1) HTML ya URL se APK banana — single-file HTML ya kisi "
-                + "website ke URL se, phone par hi (koi PC/server nahi)\n"
-                + "2) Package ID set karna — app ke naam, HTML ke <title> "
-                + "ya file ke naam ke aadhar par\n"
-                + "Saath wali suvidhayein: 🎨 Icon Maker (apna design kiya "
-                + "icon — rang, 13 patterns, icon par text + Saved Icons "
-                + "picker), 📄 HTMLs / 📦 APKs tabs (files Downloads/SP "
-                + "WEB OS/ me), 🌙 Dark Mode, ❓ Help Center, Auto Save "
-                + "toggles (HTMLs / APKs / Icons).\n"
-                + "Features builder me NAHI chune jate — woh sab har "
-                + "generated app ke andar pehle se hote hain (neeche "
-                + "section 2)."));
+                "1) Build an APK from single-file HTML or a website URL, on "
+                + "the phone (no PC/server)\n"
+                + "2) Set the Package ID from the app name, HTML <title> or "
+                + "file name\n"
+                + "Also: 🎨 Icon Maker (color, 13 patterns, text, Saved "
+                + "Icons), 📄 HTMLs / 📦 APKs tabs, 🌙 Dark Mode, ❓ Help "
+                + "Center, Auto Save toggles + auto-save folder.\n"
+                + "🌐 SP Browser is included as a second app icon.\n"
+                + "Features are not chosen here — they are inside each built "
+                + "app (section 2)."));
 
-        col.addView(heading("2) 📱 हर generated app के अंदर — browser bar + ⭐ panel", 16), lp(16));
+        col.addView(heading("2) 📱 Inside each built app — browser bar + ⭐ panel", 16), lp(16));
         col.addView(bodyText(
-                "Upar browser bar: ◀ peeche, ▶ aage, ↻ reload / ✖ stop, "
-                + "address/search box (URL ya search shabd + Go) aur "
-                + "loading progress. URL apps me bar pehle se dikhti "
-                + "hai, HTML apps me panel se chalu hoti hai.\n"
-                + "App ke top-right kone me bada sa '⭐' star dabane par "
-                + "Control Panel khulta hai. SAB kuch HAR app me hai "
-                + "(HTML ho ya URL) aur LIVE badalta hai, app ki apni "
-                + "memory me save rehta hai:\n"
-                + "🌙 Night Mode (asli dark, bina page refresh)\n"
+                "Browser bar: ◀ back, ▶ forward, ↻ reload / ✖ stop, "
+                + "address/search box and loading progress. Shown by default "
+                + "in URL apps; enable it from the panel in HTML apps.\n"
+                + "Tap the big '⭐' at the top-right for the Control Panel. "
+                + "Everything below is in every app and changes LIVE:\n"
+                + "🌙 Night Mode\n"
                 + "⛶ Full Screen\n"
                 + "📺 Background Play\n"
                 + "🖼️ PiP Mode\n"
@@ -1707,40 +1867,29 @@ public class MainActivity extends Activity {
                 + "🖥️ Desktop Mode\n"
                 + "🌐 Browser Bar on/off\n"
                 + "🤫 Browse History\n"
-                + "🔒 App Lock — 4–6 ankon ke PIN se app lock; app "
-                + "khulne par aur background se wapas aane par (10 "
-                + "second ki grace ke baad) PIN mangta hai. PIN sirf "
-                + "hash bankar save hota hai.\n"
-                + "Downloads browser jaise: http/https, blob aur data "
-                + "files Downloads folder me save hoti hain. Page load "
-                + "fail ho to Retry wala error page aata hai."));
+                + "🔒 App Lock — 4–6 digit PIN, stored hashed only\n"
+                + "Downloads (http/https, blob, data) save to Downloads. "
+                + "Failed page loads show a Retry page."));
 
-        col.addView(heading("3) 🔌 Generated app की native शक्तियाँ (SpWebOS bridge)", 16), lp(16));
+        col.addView(heading("3) 🔌 Native bridge (SpWebOS)", 16), lp(16));
         col.addView(bodyText(
-                "• SpWebOS.notify(title, body) — turant notification\n"
-                + "• SpWebOS.scheduleNotify(seconds, title, body) — app "
-                + "band ho tab bhi time par reminder\n"
-                + "• SpWebOS.keepAlive(true/false) — app ko background me "
-                + "zinda rakhne wala service\n"
-                + "• SpWebOS.toast(text) — chhota sa message"));
+                "• SpWebOS.notify(title, body) — instant notification\n"
+                + "• SpWebOS.scheduleNotify(seconds, title, body) — reminder, "
+                + "even when the app is closed\n"
+                + "• SpWebOS.keepAlive(true/false) — background keep-alive\n"
+                + "• SpWebOS.toast(text) — small message"));
 
-        col.addView(heading("4) ⚠️ सीमाएँ — ईमानदारी से", 16), lp(16));
+        col.addView(heading("4) ⚠️ Limits", 16), lp(16));
         col.addView(bodyText(
-                "• 📺 Background Play best-effort hai: WebView pause nahi "
-                + "hota + keep-alive service chalta hai, lekin OS/OEM "
-                + "battery manager bhaari dabav me app ko band kar sakta "
-                + "hai — ye Android ki seema hai.\n"
-                + "• 🖼️ PiP tabhi khulta hai jab video HTML5 fullscreen "
-                + "me chal raha ho (Home dabane par); har site PiP allow "
-                + "nahi karti.\n"
-                + "• ⬇️ Streaming (blob/DASH) video, jaise YouTube, seedha "
-                + "download nahi hote — sirf asal file wale download "
-                + "chalte hain.\n"
-                + "• 🧩 Asli browser extensions (Chrome wale) WebView me "
-                + "NAHI chal sakte — ye Android ki seema hai.\n"
-                + "• 🔒 App Lock ka PIN bhool jao to use todne ka koi "
-                + "tareeka NAHI hai (PIN sirf hash bankar save hota hai) "
-                + "— app uninstall karke dobara banana padega."));
+                "• 📺 Background Play is best-effort — the OS battery "
+                + "manager can still stop the app under heavy pressure.\n"
+                + "• 🖼️ PiP needs HTML5 fullscreen video; not every site "
+                + "allows it.\n"
+                + "• ⬇️ Streaming (blob/DASH) video, e.g. YouTube, cannot "
+                + "be downloaded directly.\n"
+                + "• 🧩 Chrome extensions cannot run in WebView.\n"
+                + "• 🔒 A forgotten App Lock PIN cannot be recovered — "
+                + "rebuild the app."));
     }
 
     /** Bundled asset maujood hai ya nahi (template APKs ke liye). */
@@ -1799,22 +1948,21 @@ public class MainActivity extends Activity {
      */
     private String[] effectiveName() {
         String typed = typedName();
-        if (!typed.isEmpty()) return new String[]{typed, "aapke diye naam se"};
+        if (!typed.isEmpty()) return new String[]{typed, "your input"};
         String fromTitle = titleFromHtml(currentHtml());
-        if (fromTitle != null) return new String[]{fromTitle, "HTML title se"};
+        if (fromTitle != null) return new String[]{fromTitle, "HTML title"};
         String fromFile = fileBaseName(pickedName);
-        if (fromFile != null) return new String[]{fromFile, "file ke naam se"};
+        if (fromFile != null) return new String[]{fromFile, "file name"};
         return null;
     }
 
     private void updatePackagePreview() {
         String[] eff = effectiveName();
         if (eff == null) {
-            packagePreview.setText("Naam kisi source se nahi mila = default 'Web App' (purana wala replace hoga)");
+            packagePreview.setText("Name: Web App (default)");
         } else {
-            packagePreview.setText("App ka naam (" + eff[1] + "): " + eff[0]
-                    + "\nPackage ID: " + packageForName(eff[0])
-                    + "\nYe app alag se install hoga — baaki apps safe rahenge.");
+            packagePreview.setText("App name (" + eff[1] + "): " + eff[0]
+                    + "\nPackage ID: " + packageForName(eff[0]));
         }
     }
 
@@ -1839,10 +1987,10 @@ public class MainActivity extends Activity {
             pickedName = f.getName();
             codeBox.setText("");
             updatePackagePreview();
-            setStatus("Library se load ho gaya: " + pickedName + " (" + pickedHtml.length
-                    + " bytes)\nAb naam dekar (ya bina naam) 'APK Banao' dabao.");
+            setStatus("Loaded: " + pickedName + " (" + pickedHtml.length
+                    + " bytes)\nNow tap 'Build APK'.");
         } catch (Exception e) {
-            setStatus("Library file padhne me dikkat: " + e.getMessage());
+            setStatus("Could not read library file: " + e.getMessage());
         }
     }
 
@@ -1859,12 +2007,29 @@ public class MainActivity extends Activity {
         return cleaned;
     }
 
+    /** Build ke baad save hone wali ek file. */
+    private static class OutputFile {
+        final String name;
+        final String mime;
+        final byte[] data;   // ya data, ya srcFile — ek hi bhara hota hai
+        final File srcFile;
+        OutputFile(String name, String mime, byte[] data, File srcFile) {
+            this.name = name;
+            this.mime = mime;
+            this.data = data;
+            this.srcFile = srcFile;
+        }
+    }
+
     /**
-     * Build ke baad ki files Downloads/SP WEB OS/<AppName>/ me likhta hai —
-     * Auto Save toggles ke hisaab se: <AppName>.html, <AppName>.apk aur
-     * icon.png (jo icon APK ke andar asal me laga hai, wahi nikalkar).
-     * App ke andar kuch save NAHI hota. Status ke liye chhota sa summary
-     * text lautata hai. Background thread se call hota hai.
+     * Build ke baad ki files auto-save folder me likhta hai — Auto Save
+     * toggles ke hisaab se: <AppName>.html, <AppName>.apk aur icon.png
+     * (jo icon APK ke andar asal me laga hai, wahi nikalkar), har app ke
+     * apne <AppName>/ sub-folder me. Chuna hua folder (SAF) ho to pehle
+     * wahan; kuch bhi fail ho to bachi files default Downloads/SP WEB OS
+     * me jaati hain aur summary me saaf likha aata hai. App ke andar
+     * kuch save NAHI hota. Status ke liye summary text lautata hai.
+     * Background thread se call hota hai.
      */
     private String saveOutputsToDownloads(byte[] html, File apk, String displayLabel) {
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
@@ -1872,44 +2037,75 @@ public class MainActivity extends Activity {
         boolean saveApk = prefs.getBoolean(PREF_AUTO_SAVE_APK, true);
         boolean saveIcon = prefs.getBoolean(PREF_AUTO_SAVE_ICON, true);
         if (!saveHtml && !saveApk && !saveIcon) {
-            return "\n📥 Auto Save: teeno toggles OFF hain — Downloads me kuch save nahi hua.";
+            return "\n📥 Auto Save is OFF — nothing was saved.";
         }
         String folder = folderNameFor(displayLabel);
-        List<String> done = new ArrayList<>();
-        List<String> failed = new ArrayList<>();
+        List<OutputFile> outputs = new ArrayList<>();
         if (saveHtml && html != null) { // URL apps ke paas HTML hota hi nahi
-            if (writeToDownloads(folder, folder + ".html", "text/html", html, null)) {
-                done.add(folder + ".html");
-            } else {
-                failed.add(folder + ".html");
-            }
+            outputs.add(new OutputFile(folder + ".html", "text/html", html, null));
         }
         if (saveApk) {
-            if (writeToDownloads(folder, folder + ".apk",
-                    "application/vnd.android.package-archive", null, apk)) {
-                done.add(folder + ".apk");
-            } else {
-                failed.add(folder + ".apk");
-            }
+            outputs.add(new OutputFile(folder + ".apk",
+                    "application/vnd.android.package-archive", null, apk));
         }
         if (saveIcon) {
             byte[] icon = ApkMaker.extractIconPng(apk);
             if (icon != null) {
-                if (writeToDownloads(folder, "icon.png", "image/png", icon, null)) {
-                    done.add("icon.png");
-                } else {
-                    failed.add("icon.png");
-                }
+                outputs.add(new OutputFile("icon.png", "image/png", icon, null));
             }
         }
+
+        List<String> savedChosen = new ArrayList<>();
+        List<String> savedDownloads = new ArrayList<>();
+        List<String> failed = new ArrayList<>();
+        List<OutputFile> pending = new ArrayList<>(outputs);
+
+        Uri tree = chosenSaveFolderUri();
+        String chosenLabel = tree != null ? chosenSaveFolderLabel() : null;
+        boolean chosenFailed = false;
+        if (tree != null) {
+            try {
+                Uri appDir = ensureSafSubfolder(tree, folder);
+                if (appDir == null) throw new Exception("could not create folder");
+                List<OutputFile> stillPending = new ArrayList<>();
+                for (OutputFile o : pending) {
+                    if (writeSafFile(tree, appDir, o.name, o.mime, o.data, o.srcFile)) {
+                        savedChosen.add(o.name);
+                    } else {
+                        chosenFailed = true;
+                        stillPending.add(o);
+                    }
+                }
+                pending = stillPending;
+            } catch (Exception e) {
+                chosenFailed = true;
+            }
+        }
+        // Default path — ya chuna folder fail ho to fallback.
+        for (OutputFile o : pending) {
+            if (writeToDownloads(folder, o.name, o.mime, o.data, o.srcFile)) {
+                savedDownloads.add(o.name);
+            } else {
+                failed.add(o.name);
+            }
+        }
+
         StringBuilder sb = new StringBuilder();
-        if (!done.isEmpty()) {
-            sb.append("\n📥 Save ho gaya — Downloads/SP WEB OS/").append(folder)
-                    .append("/ : ").append(joinStrings(done));
+        if (!savedChosen.isEmpty()) {
+            sb.append("\n📥 Saved to ").append(chosenLabel).append("/").append(folder)
+                    .append("/ : ").append(joinStrings(savedChosen));
+        }
+        if (!savedDownloads.isEmpty()) {
+            if (tree != null && chosenFailed) {
+                sb.append("\n⚠️ Chosen folder unavailable — saved to Downloads/SP WEB OS/");
+            } else {
+                sb.append("\n📥 Saved to Downloads/SP WEB OS/");
+            }
+            sb.append(folder).append("/ : ").append(joinStrings(savedDownloads));
         }
         if (!failed.isEmpty()) {
-            sb.append("\n⚠️ Save nahi ho paya: ").append(joinStrings(failed))
-                    .append(" (storage permission check karo)");
+            sb.append("\n⚠️ Could not save: ").append(joinStrings(failed))
+                    .append(" (check storage permission)");
         }
         return sb.toString();
     }
@@ -1921,6 +2117,83 @@ public class MainActivity extends Activity {
             b.append(xs.get(i));
         }
         return b.toString();
+    }
+
+    /** Chune hue folder ke andar <folder> sub-folder dhundhta hai, na
+     *  mile to banata hai. Uska document Uri lautata hai (null = fail). */
+    private Uri ensureSafSubfolder(Uri tree, String folder) throws Exception {
+        String rootId = DocumentsContract.getTreeDocumentId(tree);
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, rootId);
+        Cursor c = null;
+        try {
+            c = getContentResolver().query(children, new String[]{
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE}, null, null, null);
+            if (c != null) {
+                while (c.moveToNext()) {
+                    if (folder.equals(c.getString(1))
+                            && DocumentsContract.Document.MIME_TYPE_DIR.equals(c.getString(2))) {
+                        return DocumentsContract.buildDocumentUriUsingTree(
+                                tree, c.getString(0));
+                    }
+                }
+            }
+        } finally {
+            if (c != null) c.close();
+        }
+        Uri rootDoc = DocumentsContract.buildDocumentUriUsingTree(tree, rootId);
+        return DocumentsContract.createDocument(getContentResolver(), rootDoc,
+                DocumentsContract.Document.MIME_TYPE_DIR, folder);
+    }
+
+    /** Ek file chune hue folder ke app sub-folder me likhta hai. Same
+     *  naam wali purani file pehle hat ti hai (replace — duplicate
+     *  "(1)" wali files nahi banti). Fail ho to false, caller Downloads
+     *  par fallback karta hai. */
+    private boolean writeSafFile(Uri tree, Uri appDir, String fileName, String mime,
+                                 byte[] data, File srcFile) {
+        Uri created = null;
+        try {
+            String appDocId = DocumentsContract.getDocumentId(appDir);
+            Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(
+                    tree, appDocId);
+            Cursor c = null;
+            try {
+                c = getContentResolver().query(children, new String[]{
+                        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                        DocumentsContract.Document.COLUMN_DISPLAY_NAME}, null, null, null);
+                if (c != null) {
+                    while (c.moveToNext()) {
+                        if (fileName.equals(c.getString(1))) {
+                            Uri old = DocumentsContract.buildDocumentUriUsingTree(
+                                    tree, c.getString(0));
+                            if (!DocumentsContract.deleteDocument(
+                                    getContentResolver(), old)) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            } finally {
+                if (c != null) c.close();
+            }
+            created = DocumentsContract.createDocument(
+                    getContentResolver(), appDir, mime, fileName);
+            if (created == null) return false;
+            try (OutputStream out = getContentResolver().openOutputStream(created, "w")) {
+                if (out == null) throw new Exception("could not open file");
+                writeBytesOrFile(out, data, srcFile);
+            }
+            return true;
+        } catch (Exception e) {
+            if (created != null) {
+                try {
+                    DocumentsContract.deleteDocument(getContentResolver(), created);
+                } catch (Exception ignored) { }
+            }
+            return false;
+        }
     }
 
     /** Ek file Downloads/SP WEB OS/<folder>/ me likhta hai. API 29+ par
@@ -2033,10 +2306,10 @@ public class MainActivity extends Activity {
         Bitmap bmp = f.exists() ? BitmapFactory.decodeFile(f.getAbsolutePath()) : null;
         if (bmp != null) {
             iconPreview.setImageBitmap(bmp);
-            iconStatus.setText("Custom icon \u2713 \u2014 agle APK me yahi lagega.\nBadalna ho to phir se 'App Icon Banao' dabao.");
+            iconStatus.setText("Custom icon \u2713");
         } else {
             iconPreview.setImageBitmap(null);
-            iconStatus.setText("Abhi default icon lagega (gulabi W).\nApna design banana ho to '\uD83C\uDFA8 App Icon Banao' dabao.");
+            iconStatus.setText("Default icon");
         }
     }
 
@@ -2071,11 +2344,11 @@ public class MainActivity extends Activity {
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.addView(heading("🎨 App Icon Banao", 20),
+        header.addView(heading("🎨 App Icon", 20),
                 new LinearLayout.LayoutParams(0,
                         LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         Button backBtn = new Button(this);
-        backBtn.setText("⬅ वापस");
+        backBtn.setText("⬅ Back");
         styleSmall(backBtn);
         backBtn.setTextColor(PINK_TEXT);
         backBtn.setOnClickListener(v -> closeIconMaker());
@@ -2103,11 +2376,11 @@ public class MainActivity extends Activity {
         btnRow.setOrientation(LinearLayout.HORIZONTAL);
         btnRow.setPadding(0, dp(10), 0, 0);
         Button savedBtn = new Button(this);
-        savedBtn.setText("🖼️ Saved Icons से चुनो");
+        savedBtn.setText("🖼️ Saved Icons");
         styleSmall(savedBtn);
         savedBtn.setTextColor(PINK_TEXT);
         Button closeBtn = new Button(this);
-        closeBtn.setText("✖ बंद करो");
+        closeBtn.setText("✖ Close");
         styleSmall(closeBtn);
         btnRow.addView(savedBtn, new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
@@ -2160,12 +2433,12 @@ public class MainActivity extends Activity {
                 }
                 runOnUiThread(() -> {
                     Toast.makeText(MainActivity.this,
-                            "\uD83C\uDFA8 Icon save ho gaya \u2713", Toast.LENGTH_SHORT).show();
+                            "\uD83C\uDFA8 Icon saved \u2713", Toast.LENGTH_SHORT).show();
                     refreshIconPreview();
                 });
             } catch (Exception e) {
                 runOnUiThread(() -> Toast.makeText(MainActivity.this,
-                        "Icon save nahi hua: " + e.getMessage(), Toast.LENGTH_LONG).show());
+                        "Could not save icon: " + e.getMessage(), Toast.LENGTH_LONG).show());
             }
         }
 
@@ -2175,7 +2448,7 @@ public class MainActivity extends Activity {
             customIconFile().delete();
             runOnUiThread(() -> {
                 Toast.makeText(MainActivity.this,
-                        "\u21A9 Default icon lagega", Toast.LENGTH_SHORT).show();
+                        "\u21A9 Default icon will be used", Toast.LENGTH_SHORT).show();
                 refreshIconPreview();
             });
         }
@@ -2187,8 +2460,10 @@ public class MainActivity extends Activity {
     /** Downloads/SP WEB OS/<AppName>/icon.png ka ek record. */
     private static class SavedIconItem {
         String appName;   // sub-folder ka naam (khali = seedha SP WEB OS folder)
-        Uri uri;          // API 29+ MediaStore
+        long size;
+        Uri uri;          // API 29+ MediaStore, ya SAF document
         File local;       // API 26-28 direct file
+        boolean saf;      // chune hue auto-save folder se aaya hai
     }
 
     /** Downloads ke app-folders se saare saved icon.png ikatthe karta hai.
@@ -2203,6 +2478,7 @@ public class MainActivity extends Activity {
                 String[] proj = {
                         MediaStore.Downloads._ID,
                         MediaStore.Downloads.DISPLAY_NAME,
+                        MediaStore.Downloads.SIZE,
                         MediaStore.Downloads.RELATIVE_PATH
                 };
                 String sel = MediaStore.Downloads.RELATIVE_PATH + " LIKE ?";
@@ -2212,12 +2488,14 @@ public class MainActivity extends Activity {
                 if (c != null) {
                     int idI = c.getColumnIndexOrThrow(MediaStore.Downloads._ID);
                     int nameI = c.getColumnIndexOrThrow(MediaStore.Downloads.DISPLAY_NAME);
+                    int sizeI = c.getColumnIndexOrThrow(MediaStore.Downloads.SIZE);
                     int relI = c.getColumnIndexOrThrow(MediaStore.Downloads.RELATIVE_PATH);
                     while (c.moveToNext()) {
                         String nm = c.getString(nameI);
                         if (nm == null || !nm.equalsIgnoreCase("icon.png")) continue;
                         SavedIconItem it = new SavedIconItem();
                         it.appName = appFolderFromRelativePath(c.getString(relI));
+                        it.size = c.getLong(sizeI);
                         it.uri = ContentUris.withAppendedId(coll, c.getLong(idI));
                         out.add(it);
                     }
@@ -2234,6 +2512,25 @@ public class MainActivity extends Activity {
                 collectSavedIcons(base, "", out);
             } catch (Exception ignored) { }
         }
+        // Chune hue auto-save folder (SAF) ke icon merge karo —
+        // duplicate (app + size) dobara nahi aata.
+        try {
+            Set<String> seen = new HashSet<>();
+            for (SavedIconItem it : out) {
+                seen.add((it.appName + "|" + it.size).toLowerCase(Locale.ROOT));
+            }
+            for (SafEntry e : scanSafFolder()) {
+                if (!e.fileName.equalsIgnoreCase("icon.png")) continue;
+                String key = (e.appName + "|" + e.size).toLowerCase(Locale.ROOT);
+                if (!seen.add(key)) continue;
+                SavedIconItem it = new SavedIconItem();
+                it.appName = e.appName;
+                it.size = e.size;
+                it.uri = e.uri;
+                it.saf = true;
+                out.add(it);
+            }
+        } catch (Exception ignored) { }
         return out;
     }
 
@@ -2248,6 +2545,7 @@ public class MainActivity extends Activity {
             } else if (f.getName().equalsIgnoreCase("icon.png")) {
                 SavedIconItem it = new SavedIconItem();
                 it.appName = appName;
+                it.size = f.length();
                 it.local = f;
                 out.add(it);
             }
@@ -2258,7 +2556,7 @@ public class MainActivity extends Activity {
         InputStream raw = it.uri != null
                 ? getContentResolver().openInputStream(it.uri)
                 : new FileInputStream(it.local);
-        if (raw == null) throw new Exception("file khul nahi payi");
+        if (raw == null) throw new Exception("could not open file");
         try (InputStream in = raw) {
             ByteArrayOutputStream baos = new ByteArrayOutputStream();
             byte[] buf = new byte[8192];
@@ -2279,7 +2577,7 @@ public class MainActivity extends Activity {
         final AlertDialog picker = new AlertDialog.Builder(this)
                 .setTitle("🖼️ Saved Icons")
                 .setView(scroll)
-                .setNegativeButton("✖ बंद करो", null)
+                .setNegativeButton("✖ Close", null)
                 .create();
         fillSavedIconsList(listBox, picker);
         picker.show();
@@ -2291,8 +2589,7 @@ public class MainActivity extends Activity {
             listBox.removeAllViews();
             List<SavedIconItem> icons = querySavedIcons();
             if (icons.isEmpty()) {
-                TextView empty = bodyText("कोई saved icon नहीं मिला — पहले किसी app का "
-                        + "icon बनाकर build करो।");
+                TextView empty = bodyText("No saved icons yet.");
                 empty.setPadding(dp(16), dp(16), dp(16), dp(16));
                 listBox.addView(empty);
                 return;
@@ -2302,7 +2599,7 @@ public class MainActivity extends Activity {
             }
         } catch (Exception e) {
             try {
-                TextView err = bodyText("Icons load nahi ho paye: " + e.getMessage());
+                TextView err = bodyText("Could not load icons: " + e.getMessage());
                 err.setPadding(dp(16), dp(16), dp(16), dp(16));
                 listBox.addView(err);
             } catch (Exception ignored) { }
@@ -2365,13 +2662,13 @@ public class MainActivity extends Activity {
                 out.write(bytes);
             }
             refreshIconPreview();
-            Toast.makeText(this, "🎨 Icon चुन लिया: "
+            Toast.makeText(this, "🎨 Icon selected: "
                     + (it.appName.isEmpty() ? "SP WEB OS" : it.appName),
                     Toast.LENGTH_SHORT).show();
             if (picker != null) picker.dismiss();
             closeIconMaker();
         } catch (Exception e) {
-            Toast.makeText(this, "Icon load nahi ho paya: " + e.getMessage(),
+            Toast.makeText(this, "Could not load icon: " + e.getMessage(),
                     Toast.LENGTH_LONG).show();
         }
     }
@@ -2380,13 +2677,14 @@ public class MainActivity extends Activity {
                                         final LinearLayout listBox,
                                         final Dialog picker) {
         new AlertDialog.Builder(this)
-                .setTitle("🗑️ Icon delete karo?")
+                .setTitle("🗑️ Delete icon?")
                 .setMessage((it.appName.isEmpty() ? "SP WEB OS" : it.appName)
-                        + " ka saved icon.png Downloads se hat jayega. "
-                        + "Bane hue APK aur app par koi asar nahi padega.")
+                        + "\nThis removes the saved icon.png. Built APKs are not affected.")
                 .setPositiveButton("Delete", (dialog, which) -> {
                     boolean gone = false;
-                    if (it.uri != null) {
+                    if (it.saf && it.uri != null) {
+                        gone = deleteSafDocument(it.uri);
+                    } else if (it.uri != null) {
                         try {
                             gone = getContentResolver().delete(it.uri, null, null) > 0;
                         } catch (RecoverableSecurityException e) {
@@ -2398,12 +2696,12 @@ public class MainActivity extends Activity {
                                         e.getUserAction().getActionIntent().getIntentSender(),
                                         REQ_APK_DELETE, null, 0, 0, 0);
                             } catch (Exception e2) {
-                                Toast.makeText(this, "Delete ke liye Files app use karo",
+                                Toast.makeText(this, "Use the Files app to delete",
                                         Toast.LENGTH_LONG).show();
                             }
                             return;
                         } catch (Exception e) {
-                            Toast.makeText(this, "Delete nahi ho paya: " + e.getMessage(),
+                            Toast.makeText(this, "Delete failed: " + e.getMessage(),
                                     Toast.LENGTH_LONG).show();
                             return;
                         }
@@ -2411,7 +2709,7 @@ public class MainActivity extends Activity {
                         //noinspection ResultOfMethodCallIgnored
                         gone = it.local.delete();
                     }
-                    Toast.makeText(this, gone ? "Delete ho gaya 🗑️" : "Delete nahi ho paya",
+                    Toast.makeText(this, gone ? "Deleted 🗑️" : "Delete failed",
                             Toast.LENGTH_SHORT).show();
                     fillSavedIconsList(listBox, picker);
                 })
@@ -2446,6 +2744,25 @@ public class MainActivity extends Activity {
             refreshHtmlList();
             return;
         }
+        if (requestCode == REQ_PICK_SAVE_FOLDER) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                Uri tree = data.getData();
+                try {
+                    getContentResolver().takePersistableUriPermission(tree,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                    | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                    getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                            .putString(PREF_SAVE_FOLDER_URI, tree.toString()).apply();
+                    refreshSaveFolderRow();
+                    Toast.makeText(this, "Auto-save folder: " + chosenSaveFolderLabel(),
+                            Toast.LENGTH_LONG).show();
+                } catch (Exception e) {
+                    Toast.makeText(this, "Could not use that folder: " + e.getMessage(),
+                            Toast.LENGTH_LONG).show();
+                }
+            }
+            return;
+        }
         if (requestCode == REQ_PICK_HTML && resultCode == RESULT_OK && data != null) {
             Uri uri = data.getData();
             if (uri == null) return;
@@ -2457,9 +2774,9 @@ public class MainActivity extends Activity {
                 pickedHtml = baos.toByteArray();
                 pickedName = uri.getLastPathSegment();
                 updatePackagePreview();
-                setStatus("File mil gayi: " + pickedName + " (" + pickedHtml.length + " bytes)\nAb 'APK Banao' dabao.");
+                setStatus("Loaded: " + pickedName + " (" + pickedHtml.length + " bytes)\nNow tap 'Build APK'.");
             } catch (Exception e) {
-                setStatus("File padhne mein dikkat: " + e.getMessage());
+                setStatus("Could not read file: " + e.getMessage());
             }
         }
     }
@@ -2481,7 +2798,7 @@ public class MainActivity extends Activity {
         if (isUrl) {
             String u = urlBox.getText().toString().trim();
             if (u.isEmpty()) {
-                Toast.makeText(this, "Pehle website ka URL likho", Toast.LENGTH_LONG).show();
+                Toast.makeText(this, "Enter the website URL first", Toast.LENGTH_LONG).show();
                 return;
             }
             if (!u.startsWith("http://") && !u.startsWith("https://")) u = "https://" + u;
@@ -2490,7 +2807,7 @@ public class MainActivity extends Activity {
         } else {
             html = currentHtml();
             if (html == null || html.length == 0) {
-                Toast.makeText(this, "Pehle HTML file chuno ya code paste karo",
+                Toast.makeText(this, "Choose an HTML file or paste code first",
                         Toast.LENGTH_LONG).show();
                 return;
             }
@@ -2504,12 +2821,12 @@ public class MainActivity extends Activity {
 
         // Ek hi template (v5.3): CI wala template.apk.
         if (!assetExists("template.apk")) {
-            setStatus("❌ Template (template.apk) is build me nahi mila.\n"
-                    + "SP WEB OS ka latest version install karke phir try karo.");
+            setStatus("❌ Template (template.apk) missing in this build.\n"
+                    + "Install the latest SP WEB OS and try again.");
             return;
         }
 
-        setStatus("APK ban raha hai... ⏳");
+        setStatus("Building APK... ⏳");
         installBtn.setEnabled(false);
         new Thread(() -> {
             try {
@@ -2539,17 +2856,17 @@ public class MainActivity extends Activity {
                 // save hota hai, taaki per-app folder poora rahe.
                 String saved = saveOutputsToDownloads(
                         isUrl ? redirectHtml(urlText) : html, builtApk, builtLabel);
-                setStatus("✅ APK taiyaar!\nApp: " + builtLabel + " (naam: " + nameSource + ")"
+                setStatus("✅ APK ready!\nApp: " + builtLabel + " (name: " + nameSource + ")"
                         + "\nType: " + (isUrl ? "🌐 URL — " + urlText : "📄 HTML")
-                        + "\n(Features app ke andar ⭐ panel se badlenge)"
+                        + "\n(Features: ⭐ panel inside the app)"
                         + "\nPackage: " + builtPackage
                         + saved
-                        + (iconBytes != null ? "\n🎨 Custom icon lagaya gaya." : "")
-                        + "\nAb 'Install Karo' dabao.");
+                        + (iconBytes != null ? "\n🎨 Custom icon applied." : "")
+                        + "\nNow tap 'Install'.");
                 runOnUiThread(() -> installBtn.setEnabled(true));
             } catch (Exception e) {
-                setStatus("❌ APK nahi bana: " + e.getClass().getSimpleName() + ": " + e.getMessage()
-                        + "\n(Tip: agar naam diya tha, to naam khaali karke ek baar phir try karo — default mode hamesha chalta hai.)");
+                setStatus("❌ Build failed: " + e.getClass().getSimpleName() + ": " + e.getMessage()
+                        + "\n(Tip: clear the name and try again — default mode always works.)");
             }
         }).start();
     }
@@ -2562,7 +2879,7 @@ public class MainActivity extends Activity {
         String page = "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">"
                 + "<meta http-equiv=\"refresh\" content=\"0; url=" + esc + "\">"
                 + "<title>" + esc + "</title></head><body>"
-                + "<p>Khul raha hai: <a href=\"" + esc + "\">" + esc + "</a></p>"
+                + "<p>Opening: <a href=\"" + esc + "\">" + esc + "</a></p>"
                 + "</body></html>";
         return page.getBytes(StandardCharsets.UTF_8);
     }
@@ -2570,7 +2887,7 @@ public class MainActivity extends Activity {
     private void install() {
         if (builtApk == null || !builtApk.exists()) return;
         if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
-            Toast.makeText(this, "Pehle is app ko 'unknown apps install' ki permission do", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "Allow 'install unknown apps' for this app first", Toast.LENGTH_LONG).show();
             startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                     Uri.parse("package:" + getPackageName())));
             return;
@@ -2594,10 +2911,10 @@ public class MainActivity extends Activity {
             android.app.PendingIntent sender = android.app.PendingIntent.getActivity(this, 7, intent, flags);
             session.commit(sender.getIntentSender());
             session.close();
-            setStatus("Installer khul raha hai... 📲");
+            setStatus("Opening installer... 📲");
         } catch (Exception e) {
-            setStatus("❌ Install shuru nahi hua: " + e.getMessage()
-                    + "\nAPK '📦 APKs' tab me bhi milega (Auto Save Apks ON ho to) — wahan se bhi install kar sakte ho.");
+            setStatus("❌ Install could not start: " + e.getMessage()
+                    + "\nThe APK is also in the '📦 APKs' tab (if Auto Save APKs is ON).");
         }
     }
 
@@ -2608,7 +2925,7 @@ public class MainActivity extends Activity {
             int st = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, -99);
             if (st == PackageInstaller.STATUS_SUCCESS) {
                 setStatus("🎉 '" + (builtLabel == null ? "Web App" : builtLabel)
-                        + "' install ho gaya! Home screen par dekho.");
+                        + "' installed! Check your home screen.");
             } else if (st == PackageInstaller.STATUS_PENDING_USER_ACTION) {
                 Intent confirm = intent.getParcelableExtra(Intent.EXTRA_INTENT);
                 if (confirm != null) startActivity(confirm);

@@ -10,6 +10,7 @@ import android.content.ContentValues;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
@@ -17,16 +18,14 @@ import android.util.Rational;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Parcel;
 import android.provider.MediaStore;
 import android.text.TextUtils;
 import android.view.Gravity;
-import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
-import android.view.inputmethod.EditorInfo;
-import android.view.inputmethod.InputMethodManager;
 import android.webkit.CookieManager;
 import android.webkit.GeolocationPermissions;
 import android.webkit.JavascriptInterface;
@@ -56,6 +55,7 @@ import android.widget.Toast;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -65,7 +65,6 @@ import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
-import java.net.URLDecoder;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -88,11 +87,17 @@ public class MainActivity extends Activity {
     private WebView webView;
     private FrameLayout rootLayout;
     private FrameLayout webFrame;
-    private LinearLayout browserBar;
     private ProgressBar loadProgress;
-    private EditText addressBox;
-    private Button btnBack, btnForward, btnReload;
     private boolean pageLoading;
+    // v6.3: draggable star ki haalat (edge + unchai, prefs me save)
+    private TextView starView;
+    private int starEdge = 1; // 0 = left kinara, 1 = right kinara
+    private float starYFrac = 0.02f;
+    private boolean starDragging;
+    // v6.3: session restore ke baad scroll wapas lagana hai
+    private boolean restoreScrollPending;
+    private int pendingScrollX, pendingScrollY;
+    private boolean homeSessionCleared;
     private View errorOverlay;
     private TextView errorText;
     private String lastFailedUrl;
@@ -120,7 +125,7 @@ public class MainActivity extends Activity {
 
     // ---- Panel ki LIVE haalat (sp_panel prefs ke mirror fields) ----
     private static final String PANEL_PREFS = "sp_panel";
-    private boolean pNight, pFull, pBg, pPip, pAd, pGest, pHist, pDesk, pBar;
+    private boolean pNight, pFull, pBg, pPip, pAd, pGest, pHist, pDesk;
     private String defaultUa;
     private boolean inPip;
     private boolean bgServiceOn;
@@ -151,19 +156,20 @@ public class MainActivity extends Activity {
 
         rootLayout = new FrameLayout(this);
         webView = new WebView(this);
-        // v6.2: upar browser bar (back/forward/reload/address) +
-        // loading progress, neeche WebView. Panel/lock overlays
-        // rootLayout par hi aate hain (poori screen dhakte hain);
-        // ⭐ star webFrame ke top-right kone me rehta hai taaki
-        // address bar se na takraye.
+        // v6.3: browser bar (back/forward/reload/address/Go) hata
+        // diya gaya — upar sirf patli si blue progress line rehti
+        // hai, neeche WebView. Panel/lock overlays rootLayout par
+        // hi aate hain (poori screen dhakte hain); ⭐ star webFrame
+        // ke kinare par rehta hai aur drag karke idhar-udhar ho
+        // sakta hai.
         LinearLayout column = new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
-        browserBar = buildBrowserBar();
-        column.addView(browserBar, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         loadProgress = new ProgressBar(this, null,
                 android.R.attr.progressBarStyleHorizontal);
         loadProgress.setMax(100);
+        loadProgress.setProgressTintList(ColorStateList.valueOf(0xFF2196F3));
+        loadProgress.setProgressBackgroundTintList(
+                ColorStateList.valueOf(0xFFE3F2FD));
         loadProgress.setVisibility(View.GONE);
         column.addView(loadProgress, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(3)));
@@ -239,7 +245,7 @@ public class MainActivity extends Activity {
                     startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
                 } catch (Exception e) {
                     Toast.makeText(MainActivity.this,
-                            "Ye link khul nahi paya: " + url, Toast.LENGTH_LONG).show();
+                            "Could not open this link: " + url, Toast.LENGTH_LONG).show();
                 }
                 return true;
             }
@@ -249,7 +255,6 @@ public class MainActivity extends Activity {
                 super.onPageStarted(view, url, favicon);
                 pageLoading = true;
                 hideError();
-                updateBrowserBar(url);
             }
 
             @Override
@@ -274,7 +279,7 @@ public class MainActivity extends Activity {
                 if (request != null && request.isForMainFrame()
                         && errorResponse != null && errorResponse.getStatusCode() >= 400) {
                     Toast.makeText(MainActivity.this,
-                            "Server jawab: HTTP " + errorResponse.getStatusCode(),
+                            "Server response: HTTP " + errorResponse.getStatusCode(),
                             Toast.LENGTH_SHORT).show();
                 }
             }
@@ -284,24 +289,23 @@ public class MainActivity extends Activity {
                                            SslError error) {
                 // Andha proceed NAHI: user ko saaf batao aur faisla
                 // usi ka. Cancel = page nahi khulega (surakshit).
-                String what = "certificate me dikkat hai";
+                String what = "has a certificate problem";
                 if (error != null) {
                     switch (error.getPrimaryError()) {
-                        case SslError.SSL_EXPIRED: what = "certificate ki miyaad khatm ho gayi hai"; break;
-                        case SslError.SSL_IDMISMATCH: what = "certificate is website ke naam se mel nahi khata"; break;
-                        case SslError.SSL_NOTYETVALID: what = "certificate abhi chalu nahi hua hai"; break;
-                        case SslError.SSL_UNTRUSTED: what = "certificate bharosemand nahi hai"; break;
+                        case SslError.SSL_EXPIRED: what = "has an expired certificate"; break;
+                        case SslError.SSL_IDMISMATCH: what = "has a certificate for a different site name"; break;
+                        case SslError.SSL_NOTYETVALID: what = "has a certificate that is not valid yet"; break;
+                        case SslError.SSL_UNTRUSTED: what = "has an untrusted certificate"; break;
                         default: break;
                     }
                 }
                 String host = "";
                 try { host = Uri.parse(error.getUrl()).getHost(); } catch (Exception ignored) { }
                 new AlertDialog.Builder(MainActivity.this)
-                        .setTitle("⚠️ Suraksha chetaavni")
-                        .setMessage((host == null || host.isEmpty() ? "Is website" : host)
-                                + " ka " + what + ".\n\nAage badhna jokhim bhara ho sakta hai "
-                                + "(password/bank wali site par bilkul nahi). Phir bhi kholoon?")
-                        .setPositiveButton("Phir bhi kholo", (d, w) -> handler.proceed())
+                        .setTitle("⚠️ Security warning")
+                        .setMessage((host == null || host.isEmpty() ? "This website" : host)
+                                + " " + what + ".\n\nContinuing may be risky. Open it anyway?")
+                        .setPositiveButton("Open anyway", (d, w) -> handler.proceed())
                         .setNegativeButton("Cancel", (d, w) -> handler.cancel())
                         .setOnCancelListener(d -> handler.cancel())
                         .show();
@@ -334,7 +338,6 @@ public class MainActivity extends Activity {
             public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
                 super.doUpdateVisitedHistory(view, url, isReload);
                 if (pHist && !isReload) recordHistory(url, view.getTitle());
-                updateBrowserBar(url);
             }
 
             @Override
@@ -343,7 +346,21 @@ public class MainActivity extends Activity {
                 // Title ab pakka mil gaya hoga — history entry tazaa karo.
                 if (pHist) recordHistory(url, view.getTitle());
                 pageLoading = false;
-                updateBrowserBar(url);
+                // v6.3: cookies turant disk par (login bacha rahe),
+                // restore ke baad scroll wapas, aur session save.
+                flushCookies();
+                boolean wasRestore = restoreScrollPending;
+                if (wasRestore) {
+                    restoreScrollPending = false;
+                    final int sx = pendingScrollX;
+                    final int sy = pendingScrollY;
+                    view.postDelayed(() -> {
+                        try { view.scrollTo(sx, sy); } catch (Exception ignored) { }
+                    }, 200);
+                } else {
+                    homeSessionCleared = false;
+                    saveSession();
+                }
                 // v6.2.1: blob/save-picker download shim (Muse jaise
                 // attachment downloads ke liye) — har page par, guard
                 // ke saath taaki dobara na lage.
@@ -371,7 +388,6 @@ public class MainActivity extends Activity {
                     loadProgress.setVisibility(newProgress >= 100 ? View.GONE : View.VISIBLE);
                 }
                 if (newProgress >= 100) pageLoading = false;
-                updateReloadButton();
             }
 
             @Override
@@ -400,9 +416,8 @@ public class MainActivity extends Activity {
                 ts.setSupportMultipleWindows(true);
                 CookieManager.getInstance().setAcceptThirdPartyCookies(temp, true);
                 temp.addJavascriptInterface(new SpWebOsBridge(), "SpWebOS");
-                temp.setDownloadListener((url, userAgent, contentDisposition,
-                        mimeType, contentLength) ->
-                        startDownload(temp, url, userAgent, contentDisposition, mimeType));
+                temp.setDownloadListener((dlUrl, dlUa, dlCd, dlMime, dlLen) ->
+                        startDownload(temp, dlUrl, dlUa, dlCd, dlMime));
                 temp.setWebChromeClient(new WebChromeClient() {
                     @Override
                     public boolean onShowFileChooser(WebView v,
@@ -413,7 +428,8 @@ public class MainActivity extends Activity {
                 temp.setWebViewClient(new WebViewClient() {
                     @Override
                     public boolean shouldOverrideUrlLoading(WebView v, String u) {
-                        if (u != null && (u.startsWith("blob:") || u.startsWith("data:"))) {
+                        if (u == null) return true;
+                        if (u.startsWith("blob:") || u.startsWith("data:")) {
                             // Popup me khula blob/data = download hi hai.
                             startDownload(v, u, null, null, null);
                             return true;
@@ -533,9 +549,6 @@ public class MainActivity extends Activity {
         defaultUa = s.getUserAgentString().replace("; wv", "");
         s.setUserAgentString(pDesk ? DESKTOP_UA : defaultUa);
         applyNightMode();
-        if (browserBar != null) {
-            browserBar.setVisibility(pBar ? View.VISIBLE : View.GONE);
-        }
         // v6.1: App Lock ON ho to app lock screen ke peeche se shuru
         // hota hai — jab tak PIN na khule, WebView INVISIBLE rehta
         // hai, page ka kuch dikh hi nahi sakta.
@@ -545,10 +558,10 @@ public class MainActivity extends Activity {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             applyImmersive();
         }
-        if ("url".equals(cfgType)) {
-            webView.loadUrl(cfgUrl.isEmpty() ? "https://example.com" : cfgUrl);
-        } else {
-            webView.loadUrl("file:///android_asset/index.html");
+        // v6.3: pichhla session ho to wahi khule (page + back/
+        // forward history + scroll); na ho to aam shuruaat.
+        if (!restoreSession()) {
+            webView.loadUrl(homeUrl());
         }
         installEdgeGestures();  // listener hamesha; gate panel state par hai
         addSecretStar();        // ⭐ star ab HAR app me — yahi panel ka darwaza hai
@@ -557,155 +570,11 @@ public class MainActivity extends Activity {
     }
 
 
-    // ---------------- v6.2: browser basic features
-
-    private Button barButton(String label) {
-        Button b = new Button(this);
-        b.setText(label);
-        b.setAllCaps(false);
-        b.setTextSize(15);
-        b.setMinHeight(0);
-        b.setMinWidth(0);
-        b.setPadding(dp(8), dp(6), dp(8), dp(6));
-        b.setTextColor(0xFF212121);
-        GradientDrawable g = new GradientDrawable();
-        g.setColor(0xFFEEEEEE);
-        g.setCornerRadius(dp(8));
-        b.setBackground(g);
-        return b;
-    }
-
-    /** Upar wali browser bar: ◀ peeche, ▶ aage, ↻/✖ reload/stop,
-     *  address/search box aur Go. Panel ke 🌐 Browser Bar toggle
-     *  se chhupti/dikhti hai (URL apps me default ON). */
-    private LinearLayout buildBrowserBar() {
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setBackgroundColor(0xFFFAFAFA);
-        bar.setPadding(dp(6), dp(6), dp(6), dp(6));
-
-        btnBack = barButton("◀");
-        btnBack.setContentDescription("Peeche");
-        btnBack.setOnClickListener(v -> { if (webView.canGoBack()) webView.goBack(); });
-        bar.addView(btnBack);
-
-        btnForward = barButton("▶");
-        btnForward.setContentDescription("Aage");
-        btnForward.setOnClickListener(v -> { if (webView.canGoForward()) webView.goForward(); });
-        LinearLayout.LayoutParams fp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        fp.leftMargin = dp(4);
-        bar.addView(btnForward, fp);
-
-        btnReload = barButton("↻");
-        btnReload.setContentDescription("Reload / Stop");
-        btnReload.setOnClickListener(v -> {
-            if (pageLoading) webView.stopLoading();
-            else webView.reload();
-        });
-        LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rp.leftMargin = dp(4);
-        bar.addView(btnReload, rp);
-
-        addressBox = new EditText(this);
-        addressBox.setHint("URL ya search likho…");
-        addressBox.setSingleLine(true);
-        addressBox.setTextSize(13);
-        addressBox.setTextColor(0xFF212121);
-        addressBox.setHintTextColor(0xFF9E9E9E);
-        addressBox.setInputType(android.text.InputType.TYPE_CLASS_TEXT
-                | android.text.InputType.TYPE_TEXT_VARIATION_URI);
-        addressBox.setImeOptions(EditorInfo.IME_ACTION_GO);
-        GradientDrawable ag = new GradientDrawable();
-        ag.setColor(0xFFFFFFFF);
-        ag.setCornerRadius(dp(16));
-        ag.setStroke(dp(1), 0xFFBDBDBD);
-        addressBox.setBackground(ag);
-        addressBox.setPadding(dp(12), dp(7), dp(12), dp(7));
-        addressBox.setOnEditorActionListener((v, actionId, event) -> {
-            if (actionId == EditorInfo.IME_ACTION_GO
-                    || (event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER
-                        && event.getAction() == KeyEvent.ACTION_DOWN)) {
-                goToAddress();
-                return true;
-            }
-            return false;
-        });
-        addressBox.setOnFocusChangeListener((v, hasFocus) -> {
-            if (hasFocus) addressBox.selectAll();
-            else updateBrowserBar(webView == null ? null : webView.getUrl());
-        });
-        LinearLayout.LayoutParams ap = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        ap.leftMargin = dp(6);
-        bar.addView(addressBox, ap);
-
-        Button go = barButton("Go");
-        go.setOnClickListener(v -> goToAddress());
-        LinearLayout.LayoutParams gp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        gp.leftMargin = dp(4);
-        bar.addView(go, gp);
-        return bar;
-    }
-
-    /** Address box ka text: URL lagta hai to wahi kholo, warna
-     *  Google search. Scheme na ho to https:// jod do. */
-    private void goToAddress() {
-        if (addressBox == null) return;
-        String text = addressBox.getText().toString().trim();
-        if (text.isEmpty()) return;
-        String lower = text.toLowerCase(Locale.ROOT);
-        String url;
-        if (lower.startsWith("http://") || lower.startsWith("https://")
-                || lower.startsWith("file://") || lower.startsWith("about:")) {
-            url = text;
-        } else if (!text.contains(" ") && text.contains(".")
-                && !text.startsWith(".") && !text.endsWith(".")) {
-            url = "https://" + text;
-        } else {
-            url = "https://www.google.com/search?q=" + Uri.encode(text);
-        }
-        hideError();
-        webView.loadUrl(url);
-        addressBox.clearFocus();
-        try {
-            InputMethodManager imm = (InputMethodManager)
-                    getSystemService(INPUT_METHOD_SERVICE);
-            if (imm != null) imm.hideSoftInputFromWindow(addressBox.getWindowToken(), 0);
-        } catch (Exception ignored) { }
-    }
-
-    private void updateReloadButton() {
-        if (btnReload != null) btnReload.setText(pageLoading ? "✖" : "↻");
-    }
-
-    /** Bar ki haalat tazaa: back/forward chalu-band, reload/stop,
-     *  aur address box me current URL (jab user type na kar raha ho). */
-    private void updateBrowserBar(String url) {
-        if (btnBack != null) {
-            boolean can = webView != null && webView.canGoBack();
-            btnBack.setEnabled(can);
-            btnBack.setAlpha(can ? 1f : 0.35f);
-        }
-        if (btnForward != null) {
-            boolean can = webView != null && webView.canGoForward();
-            btnForward.setEnabled(can);
-            btnForward.setAlpha(can ? 1f : 0.35f);
-        }
-        updateReloadButton();
-        if (addressBox != null && !addressBox.hasFocus() && url != null
-                && !url.startsWith("about:")) {
-            addressBox.setText(url);
-        }
-    }
+    // ---------------- error screen
 
     /** Page load fail ho to dead-end ki jagah saaf error + Retry. */
     private void showError(String url, String detail) {
         pageLoading = false;
-        updateBrowserBar(url);
         lastFailedUrl = url;
         if (errorOverlay == null) {
             LinearLayout col = new LinearLayout(this);
@@ -719,7 +588,7 @@ public class MainActivity extends Activity {
             icon.setGravity(Gravity.CENTER);
             col.addView(icon);
             TextView title = new TextView(this);
-            title.setText("Page load nahi hua");
+            title.setText("Page could not load");
             title.setTextSize(18);
             title.setTextColor(0xFF212121);
             title.setTypeface(null, android.graphics.Typeface.BOLD);
@@ -731,7 +600,7 @@ public class MainActivity extends Activity {
             errorText.setGravity(Gravity.CENTER);
             col.addView(errorText, lpWrap(8));
             Button retry = new Button(this);
-            retry.setText("↻ Phir koshish karo (Retry)");
+            retry.setText("↻ Retry");
             retry.setAllCaps(false);
             retry.setOnClickListener(v -> {
                 hideError();
@@ -750,16 +619,139 @@ public class MainActivity extends Activity {
         if (errorText != null) {
             errorText.setText((url == null ? "" : url)
                     + (detail == null || detail.isEmpty() ? ""
-                            : "\n\nWajah: " + detail)
-                    + "\n\nInternet check karke Retry dabao, ya upar "
-                    + "address bar me doosra URL likho.");
+                            : "\n\n" + detail));
         }
         errorOverlay.setVisibility(View.VISIBLE);
         errorOverlay.bringToFront();
+        if (starView != null) starView.bringToFront();
     }
 
     private void hideError() {
         if (errorOverlay != null) errorOverlay.setVisibility(View.GONE);
+    }
+
+    // ---------------- v6.3: session restore + cookies
+
+    private static final String SESSION_PREFS = "sp_session";
+    private static final String SESSION_FILE = "webview_state.bin";
+    private static final int SESSION_MAX_BYTES = 512 * 1024;
+
+    /** App ka shuruaati page (config ke hisaab se). */
+    private String homeUrl() {
+        return "url".equals(cfgType)
+                ? (cfgUrl.isEmpty() ? "https://example.com" : cfgUrl)
+                : "file:///android_asset/index.html";
+    }
+
+    private void flushCookies() {
+        try { CookieManager.getInstance().flush(); } catch (Exception ignored) { }
+    }
+
+    /** Current page + back/forward history + scroll save karo,
+     *  taaki app dobara khulne par wahi session wapas aaye.
+     *  WebView state Bundle ko Parcel se private file me likhte
+     *  hain; state bahut badi ho jaye to file hata kar sirf
+     *  last URL + scroll wala fallback rehta hai. */
+    private void saveSession() {
+        if (webView == null || homeSessionCleared) return;
+        try {
+            String url = webView.getUrl();
+            if (url == null || url.isEmpty() || url.startsWith("about:")) return;
+            getSharedPreferences(SESSION_PREFS, MODE_PRIVATE).edit()
+                    .putString("last_url", url)
+                    .putInt("scroll_x", webView.getScrollX())
+                    .putInt("scroll_y", webView.getScrollY())
+                    .apply();
+            Bundle state = new Bundle();
+            webView.saveState(state);
+            Parcel parcel = Parcel.obtain();
+            try {
+                state.writeToParcel(parcel, 0);
+                byte[] bytes = parcel.marshall();
+                if (bytes.length <= SESSION_MAX_BYTES) {
+                    File tmp = new File(getFilesDir(), SESSION_FILE + ".tmp");
+                    try (FileOutputStream out = new FileOutputStream(tmp)) {
+                        out.write(bytes);
+                    }
+                    File dst = new File(getFilesDir(), SESSION_FILE);
+                    // rename fail ho to purani state hi rehti hai;
+                    // last_url fallback to hai hi.
+                    if (!tmp.renameTo(dst)) tmp.delete();
+                } else {
+                    new File(getFilesDir(), SESSION_FILE).delete();
+                }
+            } finally {
+                parcel.recycle();
+            }
+        } catch (Exception ignored) { }
+    }
+
+    /** Saved session wapas lao. True = session mil gaya (page
+     *  restore/load ho raha hai); false = koi session nahi,
+     *  caller aam shuruaati page khole. */
+    private boolean restoreSession() {
+        try {
+            SharedPreferences sp =
+                    getSharedPreferences(SESSION_PREFS, MODE_PRIVATE);
+            pendingScrollX = sp.getInt("scroll_x", 0);
+            pendingScrollY = sp.getInt("scroll_y", 0);
+            File f = new File(getFilesDir(), SESSION_FILE);
+            if (f.isFile() && f.length() > 0
+                    && f.length() <= SESSION_MAX_BYTES) {
+                byte[] bytes = new byte[(int) f.length()];
+                int off = 0;
+                try (FileInputStream in = new FileInputStream(f)) {
+                    while (off < bytes.length) {
+                        int n = in.read(bytes, off, bytes.length - off);
+                        if (n < 0) break;
+                        off += n;
+                    }
+                }
+                if (off == bytes.length) {
+                    Parcel parcel = Parcel.obtain();
+                    try {
+                        parcel.unmarshall(bytes, 0, bytes.length);
+                        parcel.setDataPosition(0);
+                        Bundle state =
+                                Bundle.CREATOR.createFromParcel(parcel);
+                        state.setClassLoader(getClassLoader());
+                        if (webView.restoreState(state) != null) {
+                            restoreScrollPending = true;
+                            return true;
+                        }
+                    } finally {
+                        parcel.recycle();
+                    }
+                }
+            }
+            // State file na ho/kharab ho to last URL + scroll.
+            String last = sp.getString("last_url", "");
+            if (last != null && (last.startsWith("http://")
+                    || last.startsWith("https://")
+                    || last.startsWith("file://"))) {
+                restoreScrollPending = true;
+                webView.loadUrl(last);
+                return true;
+            }
+        } catch (Exception ignored) { }
+        restoreScrollPending = false;
+        return false;
+    }
+
+    /** Home jaane par purana session saaf — agli baar app
+     *  shuruaati page se hi khulega. */
+    private void clearSession() {
+        try {
+            new File(getFilesDir(), SESSION_FILE).delete();
+        } catch (Exception ignored) { }
+        try {
+            getSharedPreferences(SESSION_PREFS, MODE_PRIVATE)
+                    .edit().clear().apply();
+        } catch (Exception ignored) { }
+        restoreScrollPending = false;
+        // Home page finish hone tak saveSession ruka rahe, warna
+        // onPause purane page ko hi session bana dega.
+        homeSessionCleared = true;
     }
 
     // ---------------- v6.2: downloads (http/https/blob/data)
@@ -771,7 +763,7 @@ public class MainActivity extends Activity {
     private void startDownload(WebView source, String url, String userAgent,
                                String contentDisposition, String mimeType) {
         if (url == null || url.isEmpty()) {
-            Toast.makeText(this, "❌ Download ka link khaali hai", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "❌ Empty download link", Toast.LENGTH_LONG).show();
             return;
         }
         String lower = url.toLowerCase(Locale.ROOT);
@@ -781,15 +773,24 @@ public class MainActivity extends Activity {
             if (lower.startsWith("http://") || lower.startsWith("https://")) {
                 DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
                 if (mimeType != null && !mimeType.isEmpty()) req.setMimeType(mimeType);
-                if (userAgent != null) req.addRequestHeader("User-Agent", userAgent);
+                // UA listener se na mile to source WebView ka UA lo
+                // (popup window se aaye download me bhi sahi jaye).
+                String ua = userAgent;
+                if (ua == null && source != null) {
+                    ua = source.getSettings().getUserAgentString();
+                }
+                if (ua != null) req.addRequestHeader("User-Agent", ua);
                 String cookie = CookieManager.getInstance().getCookie(url);
-                if (cookie != null) req.addRequestHeader("Cookie", cookie);
-                String referer = webView == null ? null : webView.getUrl();
+                if (cookie != null && !cookie.isEmpty()) {
+                    req.addRequestHeader("Cookie", cookie);
+                }
+                String referer = source != null ? source.getUrl()
+                        : (webView == null ? null : webView.getUrl());
                 if (referer != null && referer.startsWith("http")) {
                     req.addRequestHeader("Referer", referer);
                 }
                 req.setTitle(fileName);
-                req.setDescription("SP WEB OS se download");
+                req.setDescription("SP WEB OS download");
                 req.setNotificationVisibility(
                         DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
                 req.setDestinationInExternalPublicDir(
@@ -797,10 +798,10 @@ public class MainActivity extends Activity {
                 req.setAllowedOverMetered(true);
                 req.setAllowedOverRoaming(true);
                 DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
-                if (dm == null) throw new Exception("DownloadManager nahi mila");
+                if (dm == null) throw new Exception("Download manager unavailable");
                 dm.enqueue(req);
-                Toast.makeText(this, "⬇️ Download shuru: " + fileName
-                        + " (Downloads folder me milega)", Toast.LENGTH_LONG).show();
+                Toast.makeText(this, "⬇️ Download started: " + fileName
+                        + " (in Downloads)", Toast.LENGTH_LONG).show();
             } else if (lower.startsWith("blob:")) {
                 downloadBlob(source, url, fileName, mimeType);
             } else if (lower.startsWith("data:")) {
@@ -812,13 +813,13 @@ public class MainActivity extends Activity {
                     startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
                 } catch (Exception e) {
                     Toast.makeText(this,
-                            "❌ Is type ka download yahan nahi ho sakta: "
+                            "❌ This download type is not supported: "
                                     + url.substring(0, Math.min(60, url.length())),
                             Toast.LENGTH_LONG).show();
                 }
             }
         } catch (Exception e) {
-            Toast.makeText(this, "❌ Download nahi ho paya: " + e.getMessage(),
+            Toast.makeText(this, "❌ Download failed: " + e.getMessage(),
                     Toast.LENGTH_LONG).show();
         }
     }
@@ -826,9 +827,10 @@ public class MainActivity extends Activity {
     /** blob: URL sirf page ke andar zinda hota hai — page se hi
      *  fetch karke base64 me bridge ko bhejo, wahan file banti hai. */
     private void downloadBlob(WebView source, String url, String fileName, String mimeType) {
-        Toast.makeText(this, "⬇️ Download taiyaar ho raha hai: " + fileName,
+        Toast.makeText(this, "⬇️ Preparing download: " + fileName,
                 Toast.LENGTH_SHORT).show();
         WebView view = source != null ? source : webView;
+        if (view == null) return;
         // Shim ka registry pehle (site URL revoke kar de to bhi blob
         // haath me rehta hai), warna seedha fetch. Dono fail hon to
         // wajah ke saath toast — chupchaap fail nahi.
@@ -840,8 +842,8 @@ public class MainActivity extends Activity {
                 + "if(!r.ok)throw new Error('HTTP '+r.status);return r.blob();})"
                 + ".then(function(b){window.__spBlobToBridge&&window.__spBlobToBridge(b,"
                 + JSONObject.quote(fileName) + ");})"
-                + ".catch(function(e){SpWebOS.toast('❌ Download nahi ho paya: '+e);});"
-                + "}catch(e){SpWebOS.toast('❌ Download nahi ho paya: '+e);}})();";
+                + ".catch(function(e){SpWebOS.toast('❌ Download failed: '+e);});"
+                + "}catch(e){SpWebOS.toast('❌ Download failed: '+e);}})();";
         view.evaluateJavascript(js, null);
     }
 
@@ -870,17 +872,17 @@ public class MainActivity extends Activity {
             + "return u;};"
             + "URL.revokeObjectURL=function(u){try{ro(u);}catch(e){}};"
             + "window.__spBlobToBridge=function(b,name){try{"
-            + "if(b.size>33554432){SpWebOS.toast('❌ File bahut badi hai (32 MB se upar) — direct link se download karo');return;}"
+            + "if(b.size>33554432){SpWebOS.toast('❌ File too large (over 32 MB)');return;}"
             + "var fr=new FileReader();"
             + "fr.onload=function(){var s=String(fr.result);var i=s.indexOf(',');"
             + "SpWebOS.saveDownload(name||'download',b.type||'',i>=0?s.substring(i+1):'');};"
-            + "fr.onerror=function(){SpWebOS.toast('❌ Download nahi ho paya: file padhi nahi gayi');};"
-            + "fr.readAsDataURL(b);}catch(e){SpWebOS.toast('❌ Download nahi ho paya: '+e);}};"
+            + "fr.onerror=function(){SpWebOS.toast('❌ Download failed: could not read file');};"
+            + "fr.readAsDataURL(b);}catch(e){SpWebOS.toast('❌ Download failed: '+e);}};"
             + "window.__spSaveBlob=function(u,name,mime){"
             + "var b=reg[u];if(b){window.__spBlobToBridge(b,name);return;}"
             + "fetch(u).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.blob();})"
             + ".then(function(b2){window.__spBlobToBridge(b2,name);})"
-            + ".catch(function(e){SpWebOS.toast('❌ Download nahi ho paya: '+e);});};"
+            + ".catch(function(e){SpWebOS.toast('❌ Download failed: '+e);});};"
             + "document.addEventListener('click',function(ev){try{"
             + "var a=ev.target&&ev.target.closest?ev.target.closest('a[download]'):null;"
             + "if(!a)return;var href=a.href||'';"
@@ -889,7 +891,7 @@ public class MainActivity extends Activity {
             + "else if(href.indexOf('data:')===0){ev.preventDefault();ev.stopPropagation();"
             + "fetch(href).then(function(r){return r.blob();})"
             + ".then(function(b){window.__spBlobToBridge(b,a.getAttribute('download')||'download');})"
-            + ".catch(function(e){SpWebOS.toast('❌ Download nahi ho paya: '+e);});}"
+            + ".catch(function(e){SpWebOS.toast('❌ Download failed: '+e);});}"
             + "}catch(e){}},true);"
             + "if(!window.showSaveFilePicker){"
             + "window.showSaveFilePicker=function(opts){return new Promise(function(res){"
@@ -903,7 +905,7 @@ public class MainActivity extends Activity {
             + "truncate:function(){chunks=[];return Promise.resolve();},"
             + "close:function(){try{var b=new Blob(chunks);"
             + "window.__spBlobToBridge(b,name);}catch(e){"
-            + "SpWebOS.toast('❌ Download nahi ho paya: '+e);}"
+            + "SpWebOS.toast('❌ Download failed: '+e);}"
             + "return Promise.resolve();}});}});});};}"
             + "var wo=window.open;"
             + "window.open=function(u){try{"
@@ -930,10 +932,10 @@ public class MainActivity extends Activity {
                                       WebChromeClient.FileChooserParams params) {
         if (filePathCallback != null) filePathCallback.onReceiveValue(null);
         filePathCallback = callback;
-        boolean multiple = params.getMode()
+        boolean multiple = params != null && params.getMode()
                 == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE;
         try {
-            if (params.isCaptureEnabled()) {
+            if (params != null && params.isCaptureEnabled()) {
                 // Camera capture wala input — WebView ka apna intent.
                 startActivityForResult(params.createIntent(), REQ_FILE_CHOOSER);
                 return true;
@@ -941,11 +943,12 @@ public class MainActivity extends Activity {
             Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             intent.addCategory(Intent.CATEGORY_OPENABLE);
             intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, multiple);
-            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
             // Accept types: ek saaf MIME ho to wahi, kai hon to
             // */* + EXTRA_MIME_TYPES, extension (.pdf) ko MIME banao.
             List<String> mimes = new ArrayList<>();
-            String[] accept = params.getAcceptTypes();
+            String[] accept = params == null ? null : params.getAcceptTypes();
             if (accept != null) {
                 for (String a : accept) {
                     if (a == null) continue;
@@ -987,7 +990,7 @@ public class MainActivity extends Activity {
             ValueCallback<Uri[]> cb = filePathCallback;
             filePathCallback = null;
             if (cb != null) cb.onReceiveValue(null);
-            Toast.makeText(this, "❌ File picker nahi khula: " + e.getMessage(),
+            Toast.makeText(this, "❌ Could not open file picker: " + e.getMessage(),
                     Toast.LENGTH_LONG).show();
         }
         return true;
@@ -997,7 +1000,7 @@ public class MainActivity extends Activity {
     private void downloadDataUrl(String url, String fileName, String mimeType) {
         try {
             int comma = url.indexOf(',');
-            if (comma < 0) throw new Exception("data link kharab hai");
+            if (comma < 0) throw new Exception("Invalid data link");
             String meta = url.substring(5, comma).toLowerCase(Locale.ROOT);
             String data = url.substring(comma + 1);
             String mime = mimeType;
@@ -1009,12 +1012,11 @@ public class MainActivity extends Activity {
             if (meta.contains(";base64")) {
                 bytes = android.util.Base64.decode(data, android.util.Base64.DEFAULT);
             } else {
-                bytes = URLDecoder.decode(data, "UTF-8")
-                        .getBytes(StandardCharsets.UTF_8);
+                bytes = Uri.decode(data).getBytes(StandardCharsets.UTF_8);
             }
             saveBytesToDownloads(fileName, mime, bytes);
         } catch (Exception e) {
-            Toast.makeText(this, "❌ Download nahi ho paya: " + e.getMessage(),
+            Toast.makeText(this, "❌ Download failed: " + e.getMessage(),
                     Toast.LENGTH_LONG).show();
         }
     }
@@ -1034,10 +1036,18 @@ public class MainActivity extends Activity {
             cv.put(MediaStore.Downloads.IS_PENDING, 1);
             Uri uri = getContentResolver().insert(
                     MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
-            if (uri == null) throw new Exception("Downloads me jagah nahi bani");
-            try (OutputStream out = getContentResolver().openOutputStream(uri)) {
-                if (out == null) throw new Exception("file khul nahi payi");
-                out.write(bytes);
+            if (uri == null) throw new Exception("Could not create file in Downloads");
+            try {
+                try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+                    if (out == null) throw new Exception("Could not open file");
+                    out.write(bytes);
+                }
+            } catch (Exception e) {
+                // Aadhi bani pending file Downloads me atki na rahe.
+                try {
+                    getContentResolver().delete(uri, null, null);
+                } catch (Exception ignored) { }
+                throw e;
             }
             cv.clear();
             cv.put(MediaStore.Downloads.IS_PENDING, 0);
@@ -1061,8 +1071,8 @@ public class MainActivity extends Activity {
                 os.write(bytes);
             }
         }
-        Toast.makeText(this, "✅ Download ho gaya: " + name
-                + " (Downloads folder me hai)", Toast.LENGTH_LONG).show();
+        Toast.makeText(this, "✅ Downloaded: " + name
+                + " (in Downloads)", Toast.LENGTH_LONG).show();
     }
 
     /** File naam ki safai: khatarnak akshar hatao, extension na ho
@@ -1076,7 +1086,13 @@ public class MainActivity extends Activity {
                     .getExtensionFromMimeType(mimeType);
             if (ext != null && !ext.isEmpty()) n = n + "." + ext;
         }
-        if (n.length() > 120) n = n.substring(0, 120);
+        if (n.startsWith(".")) n = "download" + n;
+        if (n.length() > 120) {
+            int dot = n.lastIndexOf('.');
+            String ext = dot > 0 && n.length() - dot <= 10
+                    ? n.substring(dot) : "";
+            n = n.substring(0, 120 - ext.length()) + ext;
+        }
         return n;
     }
 
@@ -1189,12 +1205,19 @@ public class MainActivity extends Activity {
         });
     }
 
-    /** Top-right kone me bada sa ⭐ star (v6.2) — purane chhote
-     *  "•" dot ki jagah. Yahi secret CONTROL PANEL ka darwaza hai
-     *  (history bhi usi ke andar hai). Star saaf dikhta hai aur
-     *  aas-paas padding se tap karna bhi aasan hai. */
+    /** ⭐ star (v6.3) — control panel ka darwaza. Drag karke
+     *  kisi bhi kinare par le jao: chhodne par sabse paas wale
+     *  kinare se chipak kar aadha chhup jata hai, jagah (kinara +
+     *  unchai) prefs me save rehti hai. Halka tap = panel khulta
+     *  hai. Star webFrame ke andar hai, isliye panel/lock overlay
+     *  aur fullscreen video use dhak dete hain; edge gestures
+     *  WebView par hain, star ka touch unse alag hai. */
     private void addSecretStar() {
+        SharedPreferences sp = getSharedPreferences(PANEL_PREFS, MODE_PRIVATE);
+        starEdge = sp.getInt("star_edge", 1);
+        starYFrac = sp.getFloat("star_y", 0.02f);
         TextView star = new TextView(this);
+        starView = star;
         star.setText("⭐");
         star.setTextSize(22);
         star.setContentDescription("Control Panel");
@@ -1204,14 +1227,140 @@ public class MainActivity extends Activity {
         star.setBackground(bg);
         int pad = dp(7);
         star.setPadding(pad, pad, pad, pad);
+        star.setClickable(true);
+        star.setFocusable(true);
+        // Sahi jagah par aane tak chhupa rahe (galat kone me jhalak na mare).
+        star.setVisibility(View.INVISIBLE);
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP | Gravity.END);
+                Gravity.TOP | Gravity.START);
         lp.topMargin = dp(6);
-        lp.rightMargin = dp(6);
+        // Accessibility click ke liye; aam tap neeche touch se hota hai.
         star.setOnClickListener(v -> showPanel());
+        final float[] downRaw = new float[2];
+        final int[] downMargin = new int[2];
+        final float slop = dp(8);
+        star.setOnTouchListener((v, ev) -> {
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN: {
+                    downRaw[0] = ev.getRawX();
+                    downRaw[1] = ev.getRawY();
+                    FrameLayout.LayoutParams p =
+                            (FrameLayout.LayoutParams) v.getLayoutParams();
+                    downMargin[0] = p.leftMargin;
+                    downMargin[1] = p.topMargin;
+                    starDragging = false;
+                    return true;
+                }
+                case MotionEvent.ACTION_MOVE: {
+                    float dx = ev.getRawX() - downRaw[0];
+                    float dy = ev.getRawY() - downRaw[1];
+                    if (!starDragging && Math.hypot(dx, dy) > slop) {
+                        starDragging = true;
+                        // Aadha-chhupa hissa margin me mila do taaki
+                        // star ungli ke neeche se jump na kare.
+                        downMargin[0] += Math.round(v.getTranslationX());
+                        v.setTranslationX(0f); // drag me poora dikhe
+                        v.setAlpha(1f);
+                    }
+                    if (starDragging) {
+                        FrameLayout.LayoutParams p =
+                                (FrameLayout.LayoutParams) v.getLayoutParams();
+                        int minX = -v.getWidth() / 2;
+                        int maxX = webFrame.getWidth() - v.getWidth() / 2;
+                        int maxY = Math.max(0, webFrame.getHeight() - v.getHeight());
+                        p.leftMargin = clampInt(
+                                downMargin[0] + Math.round(dx), minX, maxX);
+                        p.topMargin = clampInt(
+                                downMargin[1] + Math.round(dy), 0, maxY);
+                        v.setLayoutParams(p);
+                    }
+                    return true;
+                }
+                case MotionEvent.ACTION_UP: {
+                    boolean wasDrag = starDragging;
+                    starDragging = false;
+                    if (wasDrag) {
+                        snapStar(v);
+                    } else {
+                        positionStar();
+                        showPanel();
+                    }
+                    return true;
+                }
+                case MotionEvent.ACTION_CANCEL: {
+                    if (starDragging) {
+                        starDragging = false;
+                        snapStar(v);
+                    } else {
+                        positionStar();
+                    }
+                    return true;
+                }
+                default:
+                    return true;
+            }
+        });
         webFrame.addView(star, lp);
+        // Screen ghume ya keyboard se unchai badle to star apne
+        // kinare par sahi unchai par wapas aa jaye.
+        webFrame.addOnLayoutChangeListener(
+                (v, left, top, right, bottom, oLeft, oTop, oRight, oBottom) -> {
+                    if (!starDragging && (right - left != oRight - oLeft
+                            || bottom - top != oBottom - oTop)) {
+                        positionStar();
+                    }
+                });
+        star.post(this::positionStar);
+    }
+
+    private static int clampInt(int v, int lo, int hi) {
+        return Math.max(lo, Math.min(hi, v));
+    }
+
+    /** Star ko uske kinare par aadha chhupa kar rakho. */
+    private void positionStar() {
+        if (starView == null || webFrame == null) return;
+        int pw = webFrame.getWidth();
+        int ph = webFrame.getHeight();
+        int sw = starView.getWidth();
+        int sh = starView.getHeight();
+        if (pw <= 0 || ph <= 0 || sw <= 0 || sh <= 0) return;
+        FrameLayout.LayoutParams p =
+                (FrameLayout.LayoutParams) starView.getLayoutParams();
+        p.gravity = Gravity.TOP | Gravity.START;
+        p.leftMargin = starEdge == 0 ? 0 : Math.max(0, pw - sw);
+        int maxY = Math.max(0, ph - sh);
+        float frac = Math.max(0f, Math.min(1f, starYFrac));
+        p.topMargin = Math.round(frac * maxY);
+        starView.setLayoutParams(p);
+        starView.setTranslationX(starEdge == 0 ? -sw / 2f : sw / 2f);
+        starView.setAlpha(0.9f);
+        starView.setVisibility(View.VISIBLE);
+    }
+
+    /** Drag chhodne par: sabse paas wala kinara chuno, unchai
+     *  ke saath save karo, aadha chhupa kar chipka do. */
+    private void snapStar(View v) {
+        int pw = webFrame.getWidth();
+        int ph = webFrame.getHeight();
+        int sw = v.getWidth();
+        int sh = v.getHeight();
+        FrameLayout.LayoutParams p =
+                (FrameLayout.LayoutParams) v.getLayoutParams();
+        int centerX = p.leftMargin + sw / 2;
+        starEdge = pw > 0 && centerX < pw / 2 ? 0 : 1;
+        int maxY = Math.max(0, ph - sh);
+        int top = clampInt(p.topMargin, 0, maxY);
+        starYFrac = maxY > 0 ? (float) top / (float) maxY : 0f;
+        try {
+            getSharedPreferences(PANEL_PREFS, MODE_PRIVATE).edit()
+                    .putInt("star_edge", starEdge)
+                    .putFloat("star_y", starYFrac)
+                    .apply();
+        } catch (Exception ignored) { }
+        positionStar();
     }
 
     /** Ek page-visit history me note karta hai — v6.1 se HAR page:
@@ -1459,7 +1608,7 @@ public class MainActivity extends Activity {
                 enterPip();
             } else if (pPip) {
                 Toast.makeText(this,
-                        "PiP ON — video ko full screen par chalakar Home dabao, chhoti window khul jayegi",
+                        "PiP ON",
                         Toast.LENGTH_LONG).show();
             }
         });
@@ -1497,17 +1646,28 @@ public class MainActivity extends Activity {
         });
         btns.add(bDesk);
 
-        Button bBar = panelButton("🌐 Browser Bar" + (pBar ? " • ON" : ""));
-        stylePanelToggle(bBar, pBar);
-        bBar.setOnClickListener(v -> {
-            pBar = !pBar;
-            savePanelState();
-            if (browserBar != null) {
-                browserBar.setVisibility(pBar ? View.VISIBLE : View.GONE);
-            }
-            refreshPanelButtons();
+        // v6.3: browser bar gaya, uski jagah panel me Reload aur
+        // Home (Home purana session saaf karke shuruaati page kholta hai).
+        Button bReload = panelButton("↻ Reload");
+        stylePanelTabBtn(bReload, false);
+        bReload.setOnClickListener(v -> {
+            panelReloadNeeded = false;
+            closePanel();
+            hideError();
+            webView.reload();
         });
-        btns.add(bBar);
+        btns.add(bReload);
+
+        Button bHome = panelButton("🏠 Home");
+        stylePanelTabBtn(bHome, false);
+        bHome.setOnClickListener(v -> {
+            panelReloadNeeded = false;
+            closePanel();
+            hideError();
+            clearSession();
+            webView.loadUrl(homeUrl());
+        });
+        btns.add(bHome);
 
         Button tHist = panelButton("🤫 History");
         stylePanelTabBtn(tHist, panelTab == 0);
@@ -1566,7 +1726,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
         final TextView empty = new TextView(this);
-        empty.setText("अभी कोई history नहीं है।");
+        empty.setText("No history yet.");
         empty.setTextSize(14);
         empty.setTextColor(0xFF757575);
         empty.setGravity(Gravity.CENTER);
@@ -1577,7 +1737,7 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
         Button clear = new Button(this);
-        clear.setText("🗑️ सारी history साफ़ करो");
+        clear.setText("🗑️ Clear all history");
         clear.setAllCaps(false);
         clear.setOnClickListener(v -> {
             try {
@@ -1742,7 +1902,7 @@ public class MainActivity extends Activity {
      *  history ON, baaki OFF (v6.1); (2) v5.3 flat keys, agar config me
      *  maujood hain to woh jeette hain (v5.3-bane apps ka vyavhaar
      *  bilkul waisa hi rehta hai); (3) v6 ka panelDefaults object;
-     *  Browser bar URL apps me default ON, HTML apps me OFF. */
+     *  (v6.3: browser bar gaya, uski koi seed nahi.) */
     private void seedPanelIfNeeded() {
         SharedPreferences sp = getSharedPreferences(PANEL_PREFS, MODE_PRIVATE);
         if (sp.getBoolean("inited", false)) return;
@@ -1753,7 +1913,6 @@ public class MainActivity extends Activity {
         if (cfgSeedHasAd) ad = cfgSeedAd;
         if (cfgSeedHasGest) gest = cfgSeedGest;
         if (cfgSeedHasHist) hist = cfgSeedHist;
-        boolean bar = "url".equals(cfgType);
         if (cfgPanelDefaults != null) {
             night = cfgPanelDefaults.optBoolean("nightMode", night);
             full = cfgPanelDefaults.optBoolean("fullScreen", full);
@@ -1763,7 +1922,6 @@ public class MainActivity extends Activity {
             gest = cfgPanelDefaults.optBoolean("gestures", gest);
             hist = cfgPanelDefaults.optBoolean("historyRec", hist);
             desk = cfgPanelDefaults.optBoolean("desktopMode", desk);
-            bar = cfgPanelDefaults.optBoolean("browserBar", bar);
         }
         try {
             sp.edit()
@@ -1776,7 +1934,6 @@ public class MainActivity extends Activity {
                     .putBoolean("gest", gest)
                     .putBoolean("hist", hist)
                     .putBoolean("desk", desk)
-                    .putBoolean("bar", bar)
                     .putBoolean("lock", false)
                     .putString("pin_hash", "")
                     .apply();
@@ -1793,11 +1950,13 @@ public class MainActivity extends Activity {
         pGest = sp.getBoolean("gest", false);
         pHist = sp.getBoolean("hist", false);
         pDesk = sp.getBoolean("desk", false);
-        pBar = sp.getBoolean("bar", "url".equals(cfgType));
         // v6.2: scripts hamesha ke liye hat gaye — purani saved
         // script haalat bhi saaf kar do.
-        if (sp.contains("applied") || sp.contains("user_scripts")) {
-            sp.edit().remove("applied").remove("user_scripts").apply();
+        if (sp.contains("applied") || sp.contains("user_scripts")
+                || sp.contains("bar")) {
+            // v6.3: browser bar bhi gaya — purani "bar" haalat saaf.
+            sp.edit().remove("applied").remove("user_scripts")
+                    .remove("bar").apply();
         }
         // v6.1 App Lock: purane apps me ye keys maujood hi nahi
         // hongi — defaults (OFF / khaali hash) se woh bilkul pehle
@@ -1819,7 +1978,6 @@ public class MainActivity extends Activity {
                     .putBoolean("gest", pGest)
                     .putBoolean("hist", pHist)
                     .putBoolean("desk", pDesk)
-                    .putBoolean("bar", pBar)
                     .putBoolean("lock", pLock)
                     .putString("pin_hash", pPinHash == null ? "" : pPinHash)
                     .apply();
@@ -1885,41 +2043,36 @@ public class MainActivity extends Activity {
         st.setTextSize(13.5f);
         st.setTextColor(0xFF424242);
         if (!hasPin) {
-            st.setText("Abhi koi PIN nahi bana hai. 4–6 ankon ka PIN banao — "
-                    + "App Lock ON hote hi app khulne par, aur background se "
-                    + "wapas aane par (10 second ki grace ke baad), wahi PIN "
-                    + "manga jayega. Bina PIN ke page ka kuch nahi dikhega.");
+            st.setText("No PIN set.");
         } else if (mode == 2) {
-            st.setText("Current PIN sahi paya gaya hai. Ab naya PIN banao:");
+            st.setText("Enter a new PIN:");
         } else {
-            st.setText("App Lock filhaal " + (pLock ? "ON ✅" : "OFF")
-                    + " hai. Lock band/chalu karne ya PIN badalne se pehle "
-                    + "current PIN likho.");
+            st.setText("App Lock is " + (pLock ? "ON ✅" : "OFF") + ".");
         }
         col.addView(st);
 
         if (mode == 1 || mode == 2) {
             final EditText pin1 = panelPinField(
-                    mode == 2 ? "Naya PIN (4–6 ank)" : "PIN banao (4–6 ank)");
+                    mode == 2 ? "New PIN (4-6 digits)" : "PIN (4-6 digits)");
             col.addView(pin1, lpWrap(10));
-            final EditText pin2 = panelPinField("Wahi PIN dobara likho");
+            final EditText pin2 = panelPinField("Repeat PIN");
             col.addView(pin2, lpWrap(8));
             Button savePin = new Button(this);
-            savePin.setText(mode == 2 ? "🔑 PIN badal do"
-                    : "🔒 PIN banakar Lock ON karo");
+            savePin.setText(mode == 2 ? "🔑 Save PIN"
+                    : "🔒 Turn on App Lock");
             savePin.setAllCaps(false);
             savePin.setOnClickListener(v -> {
                 String a = pin1.getText().toString().trim();
                 String b = pin2.getText().toString().trim();
                 if (!validPin(a)) {
                     Toast.makeText(this,
-                            "PIN 4–6 ankon ka hona chahiye (sirf number)",
+                            "PIN must be 4-6 digits",
                             Toast.LENGTH_LONG).show();
                     return;
                 }
                 if (!a.equals(b)) {
                     Toast.makeText(this,
-                            "Dono PIN ek jaise nahi hain — phir likho",
+                            "PINs do not match",
                             Toast.LENGTH_LONG).show();
                     return;
                 }
@@ -1930,13 +2083,13 @@ public class MainActivity extends Activity {
                 refreshPanelButtons();
                 showPanelTab(1);
                 Toast.makeText(this, mode == 2
-                        ? "🔑 PIN badal gaya — Lock ON hai"
-                        : "🔒 App Lock ON ho gaya", Toast.LENGTH_SHORT).show();
+                        ? "🔑 PIN changed"
+                        : "🔒 App Lock ON", Toast.LENGTH_SHORT).show();
             });
             col.addView(savePin, lpWrap(10));
             if (mode == 2) {
                 Button cancel = new Button(this);
-                cancel.setText("↩️ Rehne do");
+                cancel.setText("↩️ Cancel");
                 cancel.setAllCaps(false);
                 cancel.setOnClickListener(v -> {
                     lockFormMode = 0;
@@ -1950,11 +2103,11 @@ public class MainActivity extends Activity {
         final EditText cur = panelPinField("Current PIN");
         col.addView(cur, lpWrap(10));
         Button toggle = new Button(this);
-        toggle.setText(pLock ? "🔓 Lock band karo" : "🔒 Lock chalu karo");
+        toggle.setText(pLock ? "🔓 Turn off Lock" : "🔒 Turn on Lock");
         toggle.setAllCaps(false);
         toggle.setOnClickListener(v -> {
             if (!pinMatches(cur.getText().toString().trim())) {
-                Toast.makeText(this, "❌ Galat PIN — haalat nahi badli",
+                Toast.makeText(this, "❌ Wrong PIN",
                         Toast.LENGTH_LONG).show();
                 return;
             }
@@ -1962,16 +2115,16 @@ public class MainActivity extends Activity {
             savePanelState();
             refreshPanelButtons();
             showPanelTab(1);
-            Toast.makeText(this, pLock ? "🔒 App Lock ON" : "🔓 App Lock OFF ho gaya",
+            Toast.makeText(this, pLock ? "🔒 App Lock ON" : "🔓 App Lock OFF",
                     Toast.LENGTH_SHORT).show();
         });
         col.addView(toggle, lpWrap(10));
         Button change = new Button(this);
-        change.setText("🔑 PIN badlo");
+        change.setText("🔑 Change PIN");
         change.setAllCaps(false);
         change.setOnClickListener(v -> {
             if (!pinMatches(cur.getText().toString().trim())) {
-                Toast.makeText(this, "❌ Pehle sahi current PIN likho",
+                Toast.makeText(this, "❌ Enter current PIN first",
                         Toast.LENGTH_LONG).show();
                 return;
             }
@@ -2014,7 +2167,7 @@ public class MainActivity extends Activity {
         col.addView(name, lpWrap(8));
 
         TextView sub = new TextView(this);
-        sub.setText("Khulne ke liye PIN likho");
+        sub.setText("Enter PIN");
         sub.setTextSize(13);
         sub.setTextColor(0xFFBDBDBD);
         sub.setGravity(Gravity.CENTER);
@@ -2053,7 +2206,7 @@ public class MainActivity extends Activity {
             if (pinMatches(pinIn.getText().toString().trim())) {
                 unlockApp();
             } else {
-                err.setText("❌ Galat PIN — phir koshish karo");
+                err.setText("❌ Wrong PIN. Try again.");
                 err.setVisibility(View.VISIBLE);
                 pinIn.setText("");
             }
@@ -2264,7 +2417,7 @@ public class MainActivity extends Activity {
             // phone ki memory bhar sakti hai — saaf mana karo.
             if (base64 != null && base64.length() > 45000000) {
                 runOnUiThread(() -> Toast.makeText(MainActivity.this,
-                        "❌ File bahut badi hai (32 MB se upar) — direct link se download karo",
+                        "❌ File too large (over 32 MB)",
                         Toast.LENGTH_LONG).show());
                 return;
             }
@@ -2276,13 +2429,13 @@ public class MainActivity extends Activity {
                         saveBytesToDownloads(fileName, mimeType, bytes);
                     } catch (Exception e) {
                         Toast.makeText(MainActivity.this,
-                                "❌ Download save nahi hua: " + e.getMessage(),
+                                "❌ Could not save download: " + e.getMessage(),
                                 Toast.LENGTH_LONG).show();
                     }
                 });
             } catch (Exception e) {
                 runOnUiThread(() -> Toast.makeText(MainActivity.this,
-                        "❌ Download nahi ho paya: " + e.getMessage(),
+                        "❌ Download failed: " + e.getMessage(),
                         Toast.LENGTH_LONG).show());
             }
         }
@@ -2378,9 +2531,15 @@ public class MainActivity extends Activity {
 
     private void exitFullscreen() {
         if (customView == null) return;
-        rootLayout.removeView(customView);
+        // customView webFrame me joda gaya tha — usi parent se hatao
+        // (pehle rootLayout se hatane ki koshish hoti thi, view wahi
+        // atka reh jata tha).
+        View cv = customView;
         customView = null;
-        webView.setVisibility(View.VISIBLE);
+        ViewGroup parent = cv.getParent() instanceof ViewGroup
+                ? (ViewGroup) cv.getParent() : null;
+        if (parent != null) parent.removeView(cv);
+        webView.setVisibility(sessionLocked ? View.INVISIBLE : View.VISIBLE);
         // Panel ka Full Screen ON ho to screen-on hamesha rehna chahiye.
         if (!pFull) {
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -2394,6 +2553,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        // v6.3: session + cookies save — app mare to bhi wahi page,
+        // history, scroll aur login wapas milein.
+        saveSession();
+        flushCookies();
         // BG Play OFF: aam browser ki tarah WebView pause ho jata hai
         // (media ruk jata hai). ON: WebView ko pause NAHI karte aur
         // keep-alive service process ko zinda rakhta hai — media
@@ -2425,6 +2588,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onStop() {
         super.onStop();
+        saveSession();
+        flushCookies();
         // PiP band karke (X dabakar) app chhode to fullscreen video
         // saaf band ho. PiP ke andar rehte hue activity onStop par
         // aati hi nahi, isliye ye PiP ko nahi kaat-ta.
