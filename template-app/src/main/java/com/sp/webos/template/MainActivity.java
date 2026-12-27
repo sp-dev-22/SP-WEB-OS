@@ -255,6 +255,13 @@ public class MainActivity extends Activity {
                 super.onPageStarted(view, url, favicon);
                 pageLoading = true;
                 hideError();
+                // v6.3.1: download shim page shuru hote hi lagao,
+                // sirf finish par nahi — SPA page finish se pehle
+                // hi download mang sakta hai. Injection purane
+                // document me chali jaye to delayed retries naye
+                // document me laga dete hain; guard duplicate rokta hai.
+                injectDownloadShim(view);
+                injectDownloadShimSoon(view);
             }
 
             @Override
@@ -270,19 +277,11 @@ public class MainActivity extends Activity {
                 }
             }
 
-            @Override
-            public void onReceivedHttpError(WebView view, WebResourceRequest request,
-                                            WebResourceResponse errorResponse) {
-                super.onReceivedHttpError(view, request, errorResponse);
-                // Server ne jawab diya hai (404/403 jaisa) — page ka
-                // apna message hi dikhega, upar se sirf chhoti khabar.
-                if (request != null && request.isForMainFrame()
-                        && errorResponse != null && errorResponse.getStatusCode() >= 400) {
-                    Toast.makeText(MainActivity.this,
-                            "Server response: HTTP " + errorResponse.getStatusCode(),
-                            Toast.LENGTH_SHORT).show();
-                }
-            }
+            // onReceivedHttpError par koi toast nahi (v6.3.1):
+            // server ka jawab (403/404 jaisa) page khud dikhata
+            // hai aur kaam aksar chalta rehta hai — upar se toast
+            // sirf pareshan karta tha. Asli network fail par
+            // onReceivedError wala error screen pehle jaisa hai.
 
             @Override
             public void onReceivedSslError(WebView view, SslErrorHandler handler,
@@ -338,6 +337,12 @@ public class MainActivity extends Activity {
             public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
                 super.doUpdateVisitedHistory(view, url, isReload);
                 if (pHist && !isReload) recordHistory(url, view.getTitle());
+                // v6.3.1: SPA navigation (pushState/replaceState se
+                // URL badla, page reload nahi hua) ke baad bhi shim
+                // dobara check karo — guard ek hi document me
+                // duplicate nahi lagne deta, aur site ne hooks
+                // badal diye hon to repair ho jate hain.
+                injectDownloadShim(view);
             }
 
             @Override
@@ -436,6 +441,17 @@ public class MainActivity extends Activity {
                         }
                         webView.loadUrl(u);
                         return true;
+                    }
+                    @Override
+                    public void onPageStarted(WebView v, String u,
+                                              android.graphics.Bitmap favicon) {
+                        injectDownloadShim(v);
+                        injectDownloadShimSoon(v);
+                    }
+                    @Override
+                    public void doUpdateVisitedHistory(WebView v, String u,
+                                                       boolean isReload) {
+                        injectDownloadShim(v);
                     }
                     @Override
                     public void onPageFinished(WebView v, String u) {
@@ -814,12 +830,13 @@ public class MainActivity extends Activity {
                 } catch (Exception e) {
                     Toast.makeText(this,
                             "❌ This download type is not supported: "
-                                    + url.substring(0, Math.min(60, url.length())),
+                                    + url.substring(0, Math.min(60, url.length()))
+                                    + " (" + e + ")",
                             Toast.LENGTH_LONG).show();
                 }
             }
         } catch (Exception e) {
-            Toast.makeText(this, "❌ Download failed: " + e.getMessage(),
+            Toast.makeText(this, "❌ Download failed: " + e,
                     Toast.LENGTH_LONG).show();
         }
     }
@@ -827,97 +844,389 @@ public class MainActivity extends Activity {
     /** blob: URL sirf page ke andar zinda hota hai — page se hi
      *  fetch karke base64 me bridge ko bhejo, wahan file banti hai. */
     private void downloadBlob(WebView source, String url, String fileName, String mimeType) {
+        WebView view = source != null ? source : webView;
+        if (view == null) {
+            Toast.makeText(this,
+                    "❌ Download failed: page is no longer available",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
         Toast.makeText(this, "⬇️ Preparing download: " + fileName,
                 Toast.LENGTH_SHORT).show();
-        WebView view = source != null ? source : webView;
-        if (view == null) return;
-        // Shim ka registry pehle (site URL revoke kar de to bhi blob
-        // haath me rehta hai), warna seedha fetch. Dono fail hon to
-        // wajah ke saath toast — chupchaap fail nahi.
+        // v6.3.1: pehle shim pakka lagao (registry wala rasta),
+        // phir save mangao. Shim kisi wajah se na laga ho to bhi
+        // neeche wala JS khud fetch + FileReader se bridge tak
+        // pahunchta hai — pehle __spBlobToBridge na mile to
+        // download chupchaap gum ho jata tha.
+        injectDownloadShim(view);
         String js = "(function(){try{"
-                + "if(window.__spSaveBlob){window.__spSaveBlob("
-                + JSONObject.quote(url) + "," + JSONObject.quote(fileName) + ","
-                + JSONObject.quote(mimeType == null ? "" : mimeType) + ");return;}"
-                + "fetch(" + JSONObject.quote(url) + ").then(function(r){"
+                + "var u=" + JSONObject.quote(url) + ";"
+                + "var name=" + JSONObject.quote(fileName) + ";"
+                + "var mime=" + JSONObject.quote(mimeType == null ? "" : mimeType) + ";"
+                + "if(window.__spSaveBlob){"
+                + "window.__spSaveBlob(u,name,mime).catch(function(){});return;}"
+                + "fetch(u).then(function(r){"
                 + "if(!r.ok)throw new Error('HTTP '+r.status);return r.blob();})"
-                + ".then(function(b){window.__spBlobToBridge&&window.__spBlobToBridge(b,"
-                + JSONObject.quote(fileName) + ");})"
-                + ".catch(function(e){SpWebOS.toast('❌ Download failed: '+e);});"
-                + "}catch(e){SpWebOS.toast('❌ Download failed: '+e);}})();";
-        view.evaluateJavascript(js, null);
+                + ".then(function(b){"
+                + "if(b.size>33554432)throw new Error('File too large (over 32 MB)');"
+                + "var fr=new FileReader();"
+                + "fr.onload=function(){try{var t=String(fr.result);"
+                + "var i=t.indexOf(',');"
+                + "if(i<0)throw new Error('Could not read file data');"
+                + "SpWebOS.saveDownload(name,mime||b.type||'',t.substring(i+1));"
+                + "}catch(e){SpWebOS.toast('❌ Download failed: '"
+                + "+(e&&e.message?e.message:e));}};"
+                + "fr.onerror=function(){SpWebOS.toast('❌ Download failed: '"
+                + "+(fr.error&&fr.error.message?fr.error.message:'could not read file'))};"
+                + "fr.readAsDataURL(b);})"
+                + ".catch(function(e){SpWebOS.toast('❌ Download failed: '"
+                + "+(e&&e.message?e.message:e));});"
+                + "}catch(e){SpWebOS.toast('❌ Download failed: '"
+                + "+(e&&e.message?e.message:e));}})();";
+        try {
+            view.evaluateJavascript(js, null);
+        } catch (Exception e) {
+            Toast.makeText(this, "❌ Download failed: " + e,
+                    Toast.LENGTH_LONG).show();
+        }
     }
 
-    /** v6.2.1 download shim — Muse jaise sites attachment ko fetch
-     *  karke blob banate hain, phir ya to <a download> click karte
-     *  hain (aur blob URL turant revoke kar dete hain), ya
-     *  showSaveFilePicker mangte hain jo WebView me hota hi nahi —
-     *  dono haal me site 'download failed' dikha deti thi, jabki
-     *  direct https link theek chalta tha. Shim:
-     *  1) createObjectURL wale blob yaad rakhta hai (revoke ke baad
-     *     bhi, aakhiri 5 tak — memory bandhi rahe);
-     *  2) blob:/data: wale <a download> click ko bridge se save
-     *     karta hai;
-     *  3) showSaveFilePicker ka fallback deta hai (writable stream
-     *     ke chunks jodkar bridge ko bhejta hai);
-     *  4) window.open(blob:/data:) ko download bana deta hai.
-     *  Guard flag se ek page par ek hi baar lagta hai. */
+    /** v6.3.1 download shim (v6.2.1 wala mazboot kiya gaya) —
+     *  Muse jaise sites attachment ko fetch karke blob banate
+     *  hain, phir <a> click (download attribute ho ya na ho),
+     *  window.open(blob:/data:) ya showSaveFilePicker se save
+     *  mangte hain — WebView me ye raste aksar chupchaap fail
+     *  ho jate the, jabki direct https link theek chalta tha.
+     *  Shim:
+     *  1) createObjectURL wale blob yaad rakhta hai (revoke ke
+     *     baad bhi; cap: aakhiri 8 blob, kul 64 MB — Go phone
+     *     ki memory bandhi rahe);
+     *  2) blob:/data: wale har <a> click ko (download attribute
+     *     ho ya na ho) bridge se save karta hai — aam http/https
+     *     navigation links bilkul nahi rukte;
+     *  3) window.open(blob:/data:) ko download bana deta hai;
+     *  4) showSaveFilePicker ka poora fallback deta hai
+     *     (WritableStream wala, taaki pipeTo/getWriter bhi chale;
+     *     write/seek/truncate/close/abort sab);
+     *  5) har fail par wajah ke saath saaf English toast —
+     *     chupchaap fail kabhi nahi.
+     *  Guard document se bandha hai: naye document me shim phir
+     *  lagta hai, ek hi document me duplicate nahi hota, aur
+     *  SPA navigation / dobara injection par site ke badle hue
+     *  hooks repair ho jate hain (registry aur click listener
+     *  dobara nahi bante). Injection onPageStarted,
+     *  doUpdateVisitedHistory aur onPageFinished — teeno par. */
     private void injectDownloadShim(WebView view) {
         if (view == null) return;
         String js = "(function(){try{"
-            + "if(window.__spDlShim)return;window.__spDlShim=1;"
-            + "var reg={},order=[];"
-            + "var co=URL.createObjectURL.bind(URL),ro=URL.revokeObjectURL.bind(URL);"
-            + "URL.createObjectURL=function(b){var u=co(b);"
-            + "try{reg[u]=b;order.push(u);while(order.length>5){delete reg[order.shift()];}}catch(e){}"
-            + "return u;};"
-            + "URL.revokeObjectURL=function(u){try{ro(u);}catch(e){}};"
-            + "window.__spBlobToBridge=function(b,name){try{"
-            + "if(b.size>33554432){SpWebOS.toast('❌ File too large (over 32 MB)');return;}"
-            + "var fr=new FileReader();"
-            + "fr.onload=function(){var s=String(fr.result);var i=s.indexOf(',');"
-            + "SpWebOS.saveDownload(name||'download',b.type||'',i>=0?s.substring(i+1):'');};"
-            + "fr.onerror=function(){SpWebOS.toast('❌ Download failed: could not read file');};"
-            + "fr.readAsDataURL(b);}catch(e){SpWebOS.toast('❌ Download failed: '+e);}};"
-            + "window.__spSaveBlob=function(u,name,mime){"
-            + "var b=reg[u];if(b){window.__spBlobToBridge(b,name);return;}"
-            + "fetch(u).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.blob();})"
-            + ".then(function(b2){window.__spBlobToBridge(b2,name);})"
-            + ".catch(function(e){SpWebOS.toast('❌ Download failed: '+e);});};"
-            + "document.addEventListener('click',function(ev){try{"
-            + "var a=ev.target&&ev.target.closest?ev.target.closest('a[download]'):null;"
-            + "if(!a)return;var href=a.href||'';"
-            + "if(href.indexOf('blob:')===0){ev.preventDefault();ev.stopPropagation();"
-            + "window.__spSaveBlob(href,a.getAttribute('download')||'download','');}"
-            + "else if(href.indexOf('data:')===0){ev.preventDefault();ev.stopPropagation();"
-            + "fetch(href).then(function(r){return r.blob();})"
-            + ".then(function(b){window.__spBlobToBridge(b,a.getAttribute('download')||'download');})"
-            + ".catch(function(e){SpWebOS.toast('❌ Download failed: '+e);});}"
-            + "}catch(e){}},true);"
-            + "if(!window.showSaveFilePicker){"
-            + "window.showSaveFilePicker=function(opts){return new Promise(function(res){"
-            + "var name=(opts&&opts.suggestedName)||'download';var chunks=[];"
-            + "res({kind:'file',name:name,"
-            + "queryPermission:function(){return Promise.resolve('granted');},"
-            + "requestPermission:function(){return Promise.resolve('granted');},"
-            + "createWritable:function(){return Promise.resolve({"
-            + "write:function(d){chunks.push(d);return Promise.resolve();},"
-            + "seek:function(){return Promise.resolve();},"
-            + "truncate:function(){chunks=[];return Promise.resolve();},"
-            + "close:function(){try{var b=new Blob(chunks);"
-            + "window.__spBlobToBridge(b,name);}catch(e){"
-            + "SpWebOS.toast('❌ Download failed: '+e);}"
-            + "return Promise.resolve();}});}});});};}"
-            + "var wo=window.open;"
-            + "window.open=function(u){try{"
-            + "if(typeof u==='string'&&(u.indexOf('blob:')===0||u.indexOf('data:')===0)){"
-            + "if(u.indexOf('blob:')===0)window.__spSaveBlob(u,'download','');"
-            + "else fetch(u).then(function(r){return r.blob();})"
-            + ".then(function(b){window.__spBlobToBridge(b,'download');});"
-            + "return{closed:false,close:function(){},focus:function(){},"
-            + "location:{href:u}};}}catch(e){}"
-            + "return wo.apply(window,arguments);};"
-            + "}catch(e){}})();";
+            + "var st=window.__spDlShimState;"
+            + "if(st&&st.doc===document){st.repair();return;}"
+            + "var reg={},order=[],regBytes=0;"
+            + "var origCo=URL.createObjectURL.bind(URL);"
+            + "var origRo=URL.revokeObjectURL.bind(URL);"
+            + "var origOpen=window.open;"
+            + "var origPush=null,origReplace=null;"
+            + "try{origPush=history.pushState;origReplace=history.replaceState;}catch(e){}"
+            + "function errText(e){return e&&e.message?String(e.message):String(e);}"
+            + "function fail(e){var m=errText(e);try{e.__spToasted=1;}catch(x){}try{SpWebOS.toast('❌ Download failed: '+m);}catch(x){}return m;}"
+            + "function failPromise(e){fail(e);return Promise.reject(e instanceof Error?e:new Error(errText(e)));}"
+            + "function blobToBridge(b,name,mime){"
+            + "  try{"
+            + "    if(!b||typeof b.size!=='number')throw new Error('File data is missing');"
+            + "    if(b.size>33554432)throw new Error('File too large (over 32 MB)');"
+            + "  }catch(e){return failPromise(e);}"
+            + "  return new Promise(function(resolve,reject){"
+            + "    try{"
+            + "      var fr=new FileReader();"
+            + "      fr.onload=function(){try{"
+            + "        var s=String(fr.result);var i=s.indexOf(',');"
+            + "        if(i<0)throw new Error('Could not read file data');"
+            + "        SpWebOS.saveDownload(name||'download',mime||b.type||'',s.substring(i+1));"
+            + "        resolve();"
+            + "      }catch(e){fail(e);reject(e);}};"
+            + "      fr.onerror=function(){var e=fr.error||new Error('Could not read file');fail(e);reject(e);};"
+            + "      fr.onabort=function(){var e=new Error('File reading was cancelled');fail(e);reject(e);};"
+            + "      fr.readAsDataURL(b);"
+            + "    }catch(e){fail(e);reject(e);}"
+            + "  });"
+            + "}"
+            + "function saveData(u,name){"
+            + "  try{"
+            + "    var comma=u.indexOf(',');"
+            + "    if(comma<0)throw new Error('Invalid data link');"
+            + "    var meta=u.substring(5,comma);"
+            + "    var data=u.substring(comma+1);"
+            + "    var mime=meta.split(';')[0]||'';"
+            + "    var blob;"
+            + "    if(/;base64/i.test(meta)){"
+            + "      var bin=atob(data.replace(/\\s/g,''));"
+            + "      var bytes=new Uint8Array(bin.length);"
+            + "      for(var i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i);"
+            + "      blob=new Blob([bytes],{type:mime});"
+            + "    }else{"
+            + "      blob=new Blob([decodeURIComponent(data)],{type:mime});"
+            + "    }"
+            + "    return blobToBridge(blob,name,mime);"
+            + "  }catch(e){return failPromise(e);}"
+            + "}"
+            + "function saveBlob(u,name,mime){"
+            + "  var b=reg[u];"
+            + "  if(b)return blobToBridge(b,name,mime);"
+            + "  try{"
+            + "    return fetch(u).then(function(r){"
+            + "      if(!r.ok)throw new Error('HTTP '+r.status);"
+            + "      return r.blob();"
+            + "    }).then(function(b2){return blobToBridge(b2,name,mime);})"
+            + "    .catch(function(e){if(!e||!e.__spToasted)fail(e);throw e;});"
+            + "  }catch(e){return failPromise(e);}"
+            + "}"
+            + "function saveUrl(u,name){"
+            + "  var low=u.toLowerCase();"
+            + "  if(low.indexOf('blob:')===0)return saveBlob(u,name,'');"
+            + "  return saveData(u,name);"
+            + "}"
+            + "function onClick(ev){"
+            + "  try{"
+            + "    var t=ev.target;"
+            + "    var a=t&&t.closest?t.closest('a'):null;"
+            + "    if(!a)return;"
+            + "    var href='';"
+            + "    try{href=typeof a.href==='string'?a.href:((a.href&&a.href.baseVal)||a.getAttribute('href')||'');}"
+            + "    catch(e){href=a.getAttribute('href')||'';}"
+            + "    var low=href.toLowerCase();"
+            + "    if(low.indexOf('blob:')!==0&&low.indexOf('data:')!==0)return;"
+            + "    ev.preventDefault();"
+            + "    ev.stopPropagation();"
+            + "    if(ev.stopImmediatePropagation)ev.stopImmediatePropagation();"
+            + "    var name='';"
+            + "    try{name=a.getAttribute('download')||'';}catch(e){}"
+            + "    saveUrl(href,name||'download').catch(function(){});"
+            + "  }catch(e){fail(e);}"
+            + "}"
+            + "function byteLen(d){"
+            + "  if(typeof d==='string')return new Blob([d]).size;"
+            + "  if(d&&typeof d.size==='number')return d.size;"
+            + "  if(d&&typeof d.byteLength==='number')return d.byteLength;"
+            + "  return 0;"
+            + "}"
+            + "function pickerMime(opts){"
+            + "  try{"
+            + "    var types=opts&&opts.types;"
+            + "    if(types)for(var i=0;i<types.length;i++){"
+            + "      var accept=types[i]&&types[i].accept;"
+            + "      if(accept)for(var k in accept){"
+            + "        if(k&&k!=='*/*')return k;"
+            + "      }"
+            + "    }"
+            + "  }catch(e){}"
+            + "  return '';"
+            + "}"
+            + "function makeHandle(opts){"
+            + "  var name=(opts&&opts.suggestedName)?String(opts.suggestedName):'download';"
+            + "  var mime=pickerMime(opts);"
+            + "  var parts=[],size=0,pos=0,closed=false;"
+            + "  function materialize(){"
+            + "    return new Blob(parts).arrayBuffer().then(function(buf){return new Uint8Array(buf);});"
+            + "  }"
+            + "  function writeRaw(d){"
+            + "    var len=byteLen(d);"
+            + "    if(pos===size){parts.push(d);size+=len;pos+=len;return Promise.resolve();}"
+            + "    if(pos>size){var pad=new Uint8Array(pos-size);parts.push(pad);size+=pad.length;}"
+            + "    if(pos===size){parts.push(d);size+=len;pos+=len;return Promise.resolve();}"
+            + "    return materialize().then(function(old){"
+            + "      return new Blob([d]).arrayBuffer().then(function(buf){"
+            + "        var add=new Uint8Array(buf);"
+            + "        var end=pos+add.length;"
+            + "        var out=new Uint8Array(Math.max(old.length,end));"
+            + "        out.set(old);out.set(add,pos);"
+            + "        parts=[out];size=out.length;pos=end;"
+            + "      });"
+            + "    });"
+            + "  }"
+            + "  function writeData(d){"
+            + "    try{"
+            + "      if(closed)throw new Error('File is already closed');"
+            + "      if(d&&typeof d==='object'&&typeof d.type==='string'"
+            + "          &&!(d instanceof Blob)&&!ArrayBuffer.isView(d)"
+            + "          &&!(d instanceof ArrayBuffer)){"
+            + "        if(d.type==='write'){"
+            + "          if(typeof d.position==='number')pos=d.position;"
+            + "          return writeRaw(d.data);"
+            + "        }"
+            + "        if(d.type==='seek'){pos=d.position||0;return Promise.resolve();}"
+            + "        if(d.type==='truncate')return truncateData(d.size||0);"
+            + "        throw new Error('Unsupported file write type: '+d.type);"
+            + "      }"
+            + "      if(typeof d!=='string'&&!(d instanceof Blob)"
+            + "          &&!(d instanceof ArrayBuffer)&&!ArrayBuffer.isView(d)){"
+            + "        throw new Error('Unsupported file write data');"
+            + "      }"
+            + "      return writeRaw(d);"
+            + "    }catch(e){return failPromise(e);}"
+            + "  }"
+            + "  function truncateData(n){"
+            + "    try{"
+            + "      if(n===size){pos=Math.min(pos,size);return Promise.resolve();}"
+            + "      if(n>size){"
+            + "        var pad=new Uint8Array(n-size);parts.push(pad);size=n;"
+            + "        return Promise.resolve();"
+            + "      }"
+            + "      return materialize().then(function(old){"
+            + "        parts=[old.slice(0,n)];size=n;pos=Math.min(pos,size);"
+            + "      });"
+            + "    }catch(e){return failPromise(e);}"
+            + "  }"
+            + "  function closeData(){"
+            + "    if(closed)return Promise.resolve();"
+            + "    closed=true;"
+            + "    try{"
+            + "      return blobToBridge(new Blob(parts,{type:mime}),name,mime);"
+            + "    }catch(e){return failPromise(e);}"
+            + "  }"
+            + "  function abortData(){"
+            + "    parts=[];size=0;pos=0;closed=true;"
+            + "    return Promise.resolve();"
+            + "  }"
+            + "  function makeWritable(){"
+            + "    var w=null;"
+            + "    if(typeof WritableStream!=='undefined'){"
+            + "      try{w=new WritableStream({"
+            + "        write:function(d){return writeData(d);},"
+            + "        close:function(){return closeData();},"
+            + "        abort:function(){return abortData();}"
+            + "      });}catch(e){w=null;}"
+            + "    }"
+            + "    if(!w)w={};"
+            + "    try{"
+            + "      w.write=function(d){return writeData(d);};"
+            + "      w.seek=function(p){pos=p||0;return Promise.resolve();};"
+            + "      w.truncate=function(n){return truncateData(n||0);};"
+            + "      w.close=function(){return closeData();};"
+            + "      w.abort=function(){return abortData();};"
+            + "    }catch(e){}"
+            + "    return w;"
+            + "  }"
+            + "  return {"
+            + "    kind:'file',name:name,"
+            + "    queryPermission:function(){return Promise.resolve('granted');},"
+            + "    requestPermission:function(){return Promise.resolve('granted');},"
+            + "    isSameEntry:function(other){return Promise.resolve(other===this);},"
+            + "    getFile:function(){"
+            + "      try{return Promise.resolve(new File(parts,name,{type:mime}));}"
+            + "      catch(e){return Promise.resolve(new Blob(parts,{type:mime}));}"
+            + "    },"
+            + "    createWritable:function(){return Promise.resolve(makeWritable());}"
+            + "  };"
+            + "}"
+            + "function myPicker(opts){"
+            + "  try{return Promise.resolve(makeHandle(opts||{}));}"
+            + "  catch(e){return failPromise(e);}"
+            + "}"
+            + "function fakeWindow(u){"
+            + "  var fw={closed:false,opener:window};"
+            + "  fw.close=function(){fw.closed=true;};"
+            + "  fw.focus=function(){};"
+            + "  fw.blur=function(){};"
+            + "  fw.postMessage=function(){};"
+            + "  fw.document={write:function(){},writeln:function(){},"
+            + "    open:function(){return fw.document;},close:function(){}};"
+            + "  var loc={};"
+            + "  var current=u;"
+            + "  try{"
+            + "    Object.defineProperty(loc,'href',{"
+            + "      get:function(){return current;},"
+            + "      set:function(v){"
+            + "        current=String(v);"
+            + "        var low=current.toLowerCase();"
+            + "        if(low.indexOf('blob:')===0||low.indexOf('data:')===0){"
+            + "          saveUrl(current,'download').catch(function(){});"
+            + "        }"
+            + "      }});"
+            + "    Object.defineProperty(fw,'location',{"
+            + "      get:function(){return loc;},"
+            + "      set:function(v){"
+            + "        var s=String(v);current=s;"
+            + "        var low=s.toLowerCase();"
+            + "        if(low.indexOf('blob:')===0||low.indexOf('data:')===0){"
+            + "          saveUrl(s,'download').catch(function(){});"
+            + "        }"
+            + "      }});"
+            + "  }catch(e){fw.location={href:u};}"
+            + "  return fw;"
+            + "}"
+            + "function myOpen(u){"
+            + "  var s=(u===null||u===undefined)?'':String(u);"
+            + "  var low=s.toLowerCase();"
+            + "  if(low.indexOf('blob:')===0||low.indexOf('data:')===0){"
+            + "    saveUrl(s,'download').catch(function(){});"
+            + "    return fakeWindow(s);"
+            + "  }"
+            + "  return origOpen.apply(window,arguments);"
+            + "}"
+            + "function myCo(b){"
+            + "  var u=origCo(b);"
+            + "  try{"
+            + "    if(b&&typeof b.size==='number'"
+            + "        &&(typeof Blob==='undefined'||b instanceof Blob)){"
+            + "      if(reg[u]){"
+            + "        regBytes-=reg[u].size;"
+            + "        var at=order.indexOf(u);"
+            + "        if(at>=0)order.splice(at,1);"
+            + "      }"
+            + "      reg[u]=b;order.push(u);regBytes+=b.size;"
+            + "      while(order.length>1&&(order.length>8||regBytes>67108864)){"
+            + "        var old=order.shift();"
+            + "        if(reg[old])regBytes-=reg[old].size;"
+            + "        delete reg[old];"
+            + "      }"
+            + "    }"
+            + "  }catch(e){}"
+            + "  return u;"
+            + "}"
+            + "function myRo(u){"
+            + "  try{origRo(u);}catch(e){}"
+            + "}"
+            + "function myPush(){"
+            + "  var r=origPush.apply(history,arguments);"
+            + "  try{installHooks();}catch(e){}"
+            + "  return r;"
+            + "}"
+            + "function myReplace(){"
+            + "  var r=origReplace.apply(history,arguments);"
+            + "  try{installHooks();}catch(e){}"
+            + "  return r;"
+            + "}"
+            + "function installHooks(){"
+            + "  URL.createObjectURL=myCo;"
+            + "  URL.revokeObjectURL=myRo;"
+            + "  window.open=myOpen;"
+            + "  window.showSaveFilePicker=myPicker;"
+            + "  window.__spSaveBlob=saveBlob;"
+            + "  window.__spBlobToBridge=blobToBridge;"
+            + "  window.__spDlShim=1;"
+            + "  try{"
+            + "    if(origPush)history.pushState=myPush;"
+            + "    if(origReplace)history.replaceState=myReplace;"
+            + "  }catch(e){}"
+            + "}"
+            + "document.addEventListener('click',onClick,true);"
+            + "try{window.addEventListener('popstate',function(){try{installHooks();}catch(e){}});}catch(e){}"
+            + "try{window.addEventListener('hashchange',function(){try{installHooks();}catch(e){}});}catch(e){}"
+            + "installHooks();"
+            + "window.__spDlShimState={doc:document,repair:installHooks};"
+            + "}catch(e){try{SpWebOS.toast('❌ Download failed: download helper could not start: '+(e&&e.message?e.message:e));}catch(x){}}})();";
         try { view.evaluateJavascript(js, null); } catch (Exception ignored) { }
+    }
+
+    /** onPageStarted par injection kabhi purane document me
+     *  chali jati hai aur naye page par shim lagta hi nahi —
+     *  isliye thodi der baad do baar aur try karo. Guard ki
+     *  wajah se jahan shim pehle se hai wahan kuch nahi hota,
+     *  aur page badal gaya ho to naye document me lag jata hai. */
+    private void injectDownloadShimSoon(final WebView view) {
+        if (view == null) return;
+        view.postDelayed(() -> injectDownloadShim(view), 400);
+        view.postDelayed(() -> injectDownloadShim(view), 1500);
     }
 
     /** v6.2.1 file chooser — multiple upload ka ilaaj. Pehle
@@ -1016,7 +1325,7 @@ public class MainActivity extends Activity {
             }
             saveBytesToDownloads(fileName, mime, bytes);
         } catch (Exception e) {
-            Toast.makeText(this, "❌ Download failed: " + e.getMessage(),
+            Toast.makeText(this, "❌ Download failed: " + e,
                     Toast.LENGTH_LONG).show();
         }
     }
@@ -2413,9 +2722,15 @@ public class MainActivity extends Activity {
          *  Downloads folder me file ban jata hai. */
         @JavascriptInterface
         public void saveDownload(String fileName, String mimeType, String base64) {
+            if (base64 == null) {
+                runOnUiThread(() -> Toast.makeText(MainActivity.this,
+                        "❌ Download failed: file data is missing",
+                        Toast.LENGTH_LONG).show());
+                return;
+            }
             // 32 MB se badi file base64 me bridge se lane par Go
             // phone ki memory bhar sakti hai — saaf mana karo.
-            if (base64 != null && base64.length() > 45000000) {
+            if (base64.length() > 45000000) {
                 runOnUiThread(() -> Toast.makeText(MainActivity.this,
                         "❌ File too large (over 32 MB)",
                         Toast.LENGTH_LONG).show());
@@ -2423,26 +2738,28 @@ public class MainActivity extends Activity {
             }
             try {
                 byte[] bytes = android.util.Base64.decode(
-                        base64 == null ? "" : base64, android.util.Base64.DEFAULT);
+                        base64, android.util.Base64.DEFAULT);
                 runOnUiThread(() -> {
                     try {
                         saveBytesToDownloads(fileName, mimeType, bytes);
                     } catch (Exception e) {
                         Toast.makeText(MainActivity.this,
-                                "❌ Could not save download: " + e.getMessage(),
+                                "❌ Could not save download: " + e,
                                 Toast.LENGTH_LONG).show();
                     }
                 });
             } catch (Exception e) {
                 runOnUiThread(() -> Toast.makeText(MainActivity.this,
-                        "❌ Download failed: " + e.getMessage(),
+                        "❌ Download failed: " + e,
                         Toast.LENGTH_LONG).show());
             }
         }
 
         @JavascriptInterface
         public void toast(String text) {
-            runOnUiThread(() -> Toast.makeText(MainActivity.this, text, Toast.LENGTH_SHORT).show());
+            // LENGTH_LONG: download fail ki exact wajah user padh
+            // kar bata sake, chhota toast aankh se nikal jata tha.
+            runOnUiThread(() -> Toast.makeText(MainActivity.this, text, Toast.LENGTH_LONG).show());
         }
     }
 

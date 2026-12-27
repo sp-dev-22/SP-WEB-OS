@@ -561,7 +561,7 @@ public class MainActivity extends Activity {
         LinearLayout root = tabColumn();
         root.addView(heading("⚙️ Settings", 20));
 
-        String version = "6.3.0";
+        String version = "6.3.1";
         try {
             version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception ignored) { }

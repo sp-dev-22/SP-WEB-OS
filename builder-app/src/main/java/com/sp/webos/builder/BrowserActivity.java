@@ -23,7 +23,6 @@ import android.net.http.SslError;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
-import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.text.Editable;
@@ -97,9 +96,6 @@ import org.json.JSONObject;
 public class BrowserActivity extends Activity {
 
     private static final String PREFS = "sp_browser";
-    // Auto-save folder Builder ke saath shared hai (ek hi setting).
-    private static final String BUILDER_PREFS = "sp_web_os_prefs";
-    private static final String SAVE_FOLDER_KEY = "save_folder_uri";
     private static final int MAX_TABS = 10;
     private static final int HISTORY_CAP = 200;
     private static final int DOWNLOADS_CAP = 100;
@@ -108,7 +104,6 @@ public class BrowserActivity extends Activity {
     private static final int REQ_WEB_PERMS = 2002;
     private static final int REQ_GEO_PERMS = 2003;
     private static final int REQ_NOTIFY_PERM = 2004;
-    private static final int REQ_FOLDER = 2005;
     private static final int REQ_ROLE = 2006;
     private static final int REQ_STORAGE = 2007;
 
@@ -132,12 +127,19 @@ public class BrowserActivity extends Activity {
         int progress;
         String errorUrl;
         String errorMsg;
+        // User/app dwara shuru ki gayi navigation (address bar, back/
+        // forward, retry, session restore) — redirect block ise na roke.
+        String expectedNavUrl;
+        long expectedNavUntil;
     }
 
     private SharedPreferences prefs;
     private boolean desktopMode;
     private boolean nightMode;
     private boolean adBlock = true;
+    private boolean showTabBar = true;
+    private boolean redirectBlock = true;
+    private long lastBlockedToastAt;
     private String defaultUa = "";
 
     private final List<Tab> tabs = new ArrayList<>();
@@ -187,6 +189,8 @@ public class BrowserActivity extends Activity {
         desktopMode = prefs.getBoolean("desktop", false);
         nightMode = prefs.getBoolean("night", false);
         adBlock = prefs.getBoolean("adblock", true);
+        showTabBar = prefs.getBoolean("showTabBar", true);
+        redirectBlock = prefs.getBoolean("redirectBlock", true);
         defaultUa = WebSettings.getDefaultUserAgent(this).replace("; wv", "");
 
         CookieManager cm = CookieManager.getInstance();
@@ -261,6 +265,7 @@ public class BrowserActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
         chromeBars.add(tabScroll);
+        tabScroll.setVisibility(showTabBar ? View.VISIBLE : View.GONE);
         column.addView(tabScroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -299,7 +304,18 @@ public class BrowserActivity extends Activity {
         addressBar.addView(addressBox, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
+        Button btnNewTab = barButton("+");
+        btnNewTab.setTextSize(20);
+        btnNewTab.setPadding(0, 0, 0, 0);
+        btnNewTab.setGravity(Gravity.CENTER);
+        btnNewTab.setContentDescription("New tab");
+        btnNewTab.setOnClickListener(v -> openNewTab(true));
+        addressBar.addView(btnNewTab, compactBarLp());
+
         btnReload = barButton("↻");
+        btnReload.setTextSize(18);
+        btnReload.setPadding(0, 0, 0, 0);
+        btnReload.setGravity(Gravity.CENTER);
         btnReload.setContentDescription("Reload or stop");
         btnReload.setOnClickListener(v -> {
             Tab t = activeTab();
@@ -307,11 +323,7 @@ public class BrowserActivity extends Activity {
             if (t.loading) t.web.stopLoading();
             else t.web.reload();
         });
-        LinearLayout.LayoutParams reloadLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        reloadLp.leftMargin = dp(6);
-        addressBar.addView(btnReload, reloadLp);
+        addressBar.addView(btnReload, compactBarLp());
         column.addView(addressBar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -367,14 +379,20 @@ public class BrowserActivity extends Activity {
         btnBack = barButton("‹ Back");
         btnBack.setOnClickListener(v -> {
             Tab t = activeTab();
-            if (t != null && t.web.canGoBack()) t.web.goBack();
+            if (t != null && t.web.canGoBack()) {
+                markExpectedHistoryNav(t, -1);
+                t.web.goBack();
+            }
         });
         bottomBar.addView(btnBack, bottomLp());
 
         btnForward = barButton("Forward ›");
         btnForward.setOnClickListener(v -> {
             Tab t = activeTab();
-            if (t != null && t.web.canGoForward()) t.web.goForward();
+            if (t != null && t.web.canGoForward()) {
+                markExpectedHistoryNav(t, 1);
+                t.web.goForward();
+            }
         });
         bottomBar.addView(btnForward, bottomLp());
 
@@ -401,6 +419,13 @@ public class BrowserActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT));
 
         setContentView(root);
+    }
+
+    /** Address bar ke + aur refresh: dono compact, barabar size. */
+    private LinearLayout.LayoutParams compactBarLp() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(40), dp(40));
+        lp.leftMargin = dp(6);
+        return lp;
     }
 
     private LinearLayout.LayoutParams bottomLp() {
@@ -503,7 +528,10 @@ public class BrowserActivity extends Activity {
             t.errorUrl = null;
             t.errorMsg = null;
             updateChrome();
-            if (url != null && !url.isEmpty()) t.web.loadUrl(url);
+            if (url != null && !url.isEmpty()) {
+                markExpectedNav(t, url);
+                t.web.loadUrl(url);
+            }
             else t.web.reload();
         });
         LinearLayout.LayoutParams retryLp = wrapLp();
@@ -649,6 +677,11 @@ public class BrowserActivity extends Activity {
 
     private void switchTab(int index) {
         if (tabs.isEmpty()) return;
+        // Tab switch par address bar focus/select na ho, keyboard band rahe.
+        // (View hatne par focus apne aap address bar par ja sakta hai,
+        // isliye switch ke baad post me bhi saaf karo. openNewTab(true)
+        // iske baad search box ko khud focus karta hai.)
+        clearChromeFocusAndKeyboard();
         int target = Math.max(0, Math.min(index, tabs.size() - 1));
         Tab old = activeTab();
         if (old != null && old.web.getParent() != null) {
@@ -668,17 +701,47 @@ public class BrowserActivity extends Activity {
         if (t.pendingUrl != null) {
             String url = t.pendingUrl;
             t.pendingUrl = null;
+            markExpectedNav(t, url);
             t.web.loadUrl(url);
         }
         closeFind();
         if (isNewTab(t)) refreshNewTabPage();
         rebuildTabStrip();
         updateChrome();
+        if (addressBox != null) {
+            // Sirf address bar: openNewTab(true) ne search box focus
+            // kiya ho to wo na kate.
+            addressBox.post(() -> {
+                if (addressBox.hasFocus()) {
+                    addressBox.clearFocus();
+                    hideKeyboard(addressBox);
+                }
+            });
+        }
         // Active chip dikhai de, isliye strip ko wahan scroll karo.
-        if (target < tabStrip.getChildCount()) {
+        if (showTabBar && target < tabStrip.getChildCount()) {
             final View chip = tabStrip.getChildAt(target);
             tabScroll.post(() -> tabScroll.smoothScrollTo(chip.getLeft(), 0));
         }
+    }
+
+    /** Address/find/search box ka focus saaf karo aur keyboard band karo.
+     *  Page ke input ka focus bhi tab switch par nahi rehna chahiye. */
+    private void clearChromeFocusAndKeyboard() {
+        try {
+            View focused = getCurrentFocus();
+            if (focused != null) focused.clearFocus();
+            if (addressBox != null && addressBox.hasFocus()) {
+                addressBox.clearFocus();
+            }
+            InputMethodManager imm = (InputMethodManager)
+                    getSystemService(INPUT_METHOD_SERVICE);
+            View tokenView = root != null ? root : addressBox;
+            if (imm != null && tokenView != null
+                    && tokenView.getWindowToken() != null) {
+                imm.hideSoftInputFromWindow(tokenView.getWindowToken(), 0);
+            }
+        } catch (Exception ignored) { }
     }
 
     private void closeTab(int index) {
@@ -712,6 +775,7 @@ public class BrowserActivity extends Activity {
         t.errorMsg = null;
         try {
             t.web.stopLoading();
+            markExpectedNav(t, "about:blank");
             t.web.loadUrl("about:blank");
             t.web.clearHistory();
         } catch (Exception ignored) { }
@@ -897,9 +961,41 @@ public class BrowserActivity extends Activity {
                 if (lower.startsWith("http://") || lower.startsWith("https://")
                         || lower.startsWith("about:") || lower.startsWith("blob:")
                         || lower.startsWith("data:")) {
+                    // Redirect block: bina user tap (hasGesture=false) ke
+                    // cross-site main-frame navigation roko. isRedirect()
+                    // sirf server 3xx chain par true hota hai jab ye
+                    // callback aata hai; JS/meta-refresh redirect par wo
+                    // false rehta hai, isliye faisla gesture + cross-site
+                    // par hai, sirf isRedirect par nahi. Server 3xx
+                    // chain (isRedirect=true: shortlink, login, payment
+                    // return) jaan-bujh kar chhodi gayi hai — WebView
+                    // use khud follow karta hai, todne se sahi flows
+                    // tootenge. Rukta hai JS/meta-refresh wala bina-tap
+                    // cross-site redirect.
+                    if (redirectBlock && request.isForMainFrame()
+                            && !request.hasGesture()
+                            && !request.isRedirect()
+                            && (lower.startsWith("http://")
+                                || lower.startsWith("https://"))
+                            && !isExpectedNav(t, url)
+                            && isCrossSiteRedirect(view, url)) {
+                        blockedToast("Redirect blocked: "
+                                + hostOf(url));
+                        return true;
+                    }
                     return false; // isi WebView me khule
                 }
-                // tel:, mailto:, sms:, geo:, intent:, market: -> Android ko do.
+                // tel:, mailto:, sms:, geo:, intent:, market: -> Android ko do,
+                // lekin bina tap ke auto intent/popup spam roko.
+                if (redirectBlock && !request.hasGesture()
+                        && !request.isRedirect()
+                        && !isExpectedNav(t, url)
+                        && hasLoadedPage(view)) {
+                    String scheme = request.getUrl().getScheme();
+                    blockedToast("Redirect blocked: "
+                            + (scheme == null ? "link" : scheme));
+                    return true;
+                }
                 try {
                     if (lower.startsWith("intent:")) {
                         Intent intent = Intent.parseUri(url, Intent.URI_INTENT_SCHEME);
@@ -907,8 +1003,10 @@ public class BrowserActivity extends Activity {
                             startActivity(intent);
                         } catch (Exception e) {
                             String fb = intent.getStringExtra("browser_fallback_url");
-                            if (fb != null && !fb.isEmpty()) view.loadUrl(fb);
-                            else toast("No app found for this link");
+                            if (fb != null && !fb.isEmpty()) {
+                                markExpectedNav(t, fb);
+                                view.loadUrl(fb);
+                            } else toast("No app found for this link");
                         }
                         return true;
                     }
@@ -948,6 +1046,9 @@ public class BrowserActivity extends Activity {
                     t.errorUrl = null;
                     t.errorMsg = null;
                 }
+                if (url != null && url.equals(t.expectedNavUrl)) {
+                    t.expectedNavUrl = null;
+                }
                 t.loading = true;
                 t.progress = 0;
                 if (t == activeTab()) updateChrome();
@@ -967,6 +1068,7 @@ public class BrowserActivity extends Activity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
+                t.expectedNavUrl = null;
                 t.loading = false;
                 t.progress = 100;
                 if (url != null && !"about:blank".equals(url)) {
@@ -1077,6 +1179,16 @@ public class BrowserActivity extends Activity {
             public boolean onCreateWindow(WebView view, boolean isDialog,
                                           boolean isUserGesture,
                                           android.os.Message resultMsg) {
+                // Bina user tap ke popup spam roko (redirect block ON ho to).
+                if (redirectBlock && !isUserGesture) {
+                    WebView.HitTestResult hit0 = view.getHitTestResult();
+                    String hitUrl = hit0 == null ? null : hit0.getExtra();
+                    String host = hitUrl == null ? "" : hostOf(hitUrl);
+                    blockedToast(host.isEmpty()
+                            ? "Popup blocked"
+                            : "Popup blocked: " + host);
+                    return false;
+                }
                 // target=_blank / window.open = naya tab.
                 WebView.HitTestResult hit = view.getHitTestResult();
                 String url = hit == null ? null : hit.getExtra();
@@ -1088,6 +1200,7 @@ public class BrowserActivity extends Activity {
                         saveSession();
                         return true;
                     }
+                    markExpectedNav(t, url);
                     view.loadUrl(url); // tab limit: usi tab me
                     return true;
                 }
@@ -1220,6 +1333,7 @@ public class BrowserActivity extends Activity {
         t.errorUrl = null;
         t.errorMsg = null;
         t.loading = true;
+        markExpectedNav(t, url);
         t.web.loadUrl(url);
         rebuildTabStrip();
         updateChrome();
@@ -1625,7 +1739,6 @@ public class BrowserActivity extends Activity {
             closeSheet();
             requestDefaultBrowser();
         });
-        addMenuRow(col, "Auto-save folder", this::showSettingsSheet);
         addMenuRow(col, "Clear browsing data", () -> {
             closeSheet();
             showClearDataDialog();
@@ -1648,26 +1761,14 @@ public class BrowserActivity extends Activity {
             setAdBlock(!adBlock);
             showSettingsSheet();
         });
-
-        TextView folderLabel = new TextView(this);
-        folderLabel.setText("Auto-save folder (for blob/data downloads):\n"
-                + folderDisplayName()
-                + "\nNormal downloads always go to the Downloads folder.");
-        folderLabel.setTextSize(14);
-        folderLabel.setTextColor(textColor());
-        folderLabel.setPadding(dp(14), dp(16), dp(14), dp(4));
-        col.addView(folderLabel);
-        addMenuRow(col, "Choose folder", () -> {
-            closeSheet();
-            chooseSaveFolder();
+        addMenuRow(col, "Tab bar: " + onOff(showTabBar), () -> {
+            setShowTabBar(!showTabBar);
+            showSettingsSheet();
         });
-        if (getSaveFolderUri() != null
-                && !getSaveFolderUri().isEmpty()) {
-            addMenuRow(col, "Use Downloads folder instead", () -> {
-                clearSaveFolder();
-                showSettingsSheet();
-            });
-        }
+        addMenuRow(col, "Block redirects: " + onOff(redirectBlock), () -> {
+            setRedirectBlock(!redirectBlock);
+            showSettingsSheet();
+        });
 
         addMenuRow(col, isDefaultBrowser()
                 ? "Default browser: SP Browser"
@@ -1895,6 +1996,21 @@ public class BrowserActivity extends Activity {
         Tab t = activeTab();
         if (t != null && !isNewTab(t)) t.web.reload();
         toast("Ad block " + onOff(on));
+    }
+
+    private void setShowTabBar(boolean on) {
+        showTabBar = on;
+        prefs.edit().putBoolean("showTabBar", on).apply();
+        if (tabScroll != null) {
+            tabScroll.setVisibility(on ? View.VISIBLE : View.GONE);
+        }
+        toast("Tab bar " + onOff(on));
+    }
+
+    private void setRedirectBlock(boolean on) {
+        redirectBlock = on;
+        prefs.edit().putBoolean("redirectBlock", on).apply();
+        toast("Block redirects " + onOff(on));
     }
 
     /** Android 10+ par WebView ka apna force-dark; purane par CSS
@@ -2273,12 +2389,10 @@ public class BrowserActivity extends Activity {
         }
     }
 
-    /** Bytes save karo: chuna hua auto-save folder ho to wahan,
-     *  warna Downloads (API 29+ MediaStore, purane par public folder). */
+    /** Bytes hamesha public Downloads me save karo
+     *  (API 29+ MediaStore, purane par public folder). */
     private void saveBytes(String fileName, String mimeType, byte[] bytes) {
-        String folderUri = getSaveFolderUri();
-        boolean hasFolder = folderUri != null && !folderUri.isEmpty();
-        if (!hasFolder && Build.VERSION.SDK_INT < 29 && !storageGranted()) {
+        if (Build.VERSION.SDK_INT < 29 && !storageGranted()) {
             pendingStorageAction = () -> saveBytes(fileName, mimeType, bytes);
             requestPermissions(new String[]{
                     Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_STORAGE);
@@ -2287,16 +2401,6 @@ public class BrowserActivity extends Activity {
         String name = safeFileName(fileName, mimeType);
         String mime = (mimeType == null || mimeType.isEmpty())
                 ? "application/octet-stream" : mimeType;
-        if (hasFolder) {
-            try {
-                saveBytesToFolder(Uri.parse(folderUri), name, mime, bytes);
-                recordDownload(name, "", "Saved", -1, mime, folderDisplayName());
-                toast("Saved: " + name + " (" + folderDisplayName() + ")");
-                return;
-            } catch (Exception e) {
-                toast("Chosen folder not available, saving to Downloads");
-            }
-        }
         try {
             saveBytesToDownloads(name, mime, bytes);
             recordDownload(name, "", "Saved", -1, mime, "Downloads");
@@ -2304,19 +2408,6 @@ public class BrowserActivity extends Activity {
         } catch (Exception e) {
             recordDownload(name, "", "Failed", -1, mime, "Downloads");
             toast("Download could not be saved: " + e.getMessage());
-        }
-    }
-
-    private void saveBytesToFolder(Uri treeUri, String name, String mime,
-                                   byte[] bytes) throws Exception {
-        String docId = DocumentsContract.getTreeDocumentId(treeUri);
-        Uri parent = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
-        Uri fileUri = DocumentsContract.createDocument(
-                getContentResolver(), parent, mime, name);
-        if (fileUri == null) throw new Exception("Could not create file");
-        try (OutputStream out = getContentResolver().openOutputStream(fileUri)) {
-            if (out == null) throw new Exception("Could not open file");
-            out.write(bytes);
         }
     }
 
@@ -2396,57 +2487,6 @@ public class BrowserActivity extends Activity {
         public void toast(String text) {
             runOnUiThread(() -> BrowserActivity.this.toast(text));
         }
-    }
-
-    // ================= Auto-save folder =================
-
-    /** Shared auto-save folder (Builder setting); purani browser-only
-     *  key fallback ke roop me padhi jati hai. */
-    private String getSaveFolderUri() {
-        String shared = getSharedPreferences(BUILDER_PREFS, MODE_PRIVATE)
-                .getString(SAVE_FOLDER_KEY, "");
-        if (shared != null && !shared.isEmpty()) return shared;
-        String own = prefs.getString("saveFolderUri", "");
-        return own == null ? "" : own;
-    }
-
-    private void chooseSaveFolder() {
-        try {
-            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
-            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
-                    | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                    | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
-            startActivityForResult(intent, REQ_FOLDER);
-        } catch (Exception e) {
-            toast("Folder picker could not open");
-        }
-    }
-
-    private void clearSaveFolder() {
-        String folderUri = getSaveFolderUri();
-        if (folderUri != null && !folderUri.isEmpty()) {
-            try {
-                getContentResolver().releasePersistableUriPermission(
-                        Uri.parse(folderUri),
-                        Intent.FLAG_GRANT_READ_URI_PERMISSION
-                                | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
-            } catch (Exception ignored) { }
-        }
-        getSharedPreferences(BUILDER_PREFS, MODE_PRIVATE).edit().remove(SAVE_FOLDER_KEY).apply();
-        prefs.edit().remove("saveFolderUri").apply();
-        toast("Downloads folder will be used");
-    }
-
-    private String folderDisplayName() {
-        String folderUri = getSaveFolderUri();
-        if (folderUri == null || folderUri.isEmpty()) return "Downloads (default)";
-        try {
-            String docId = DocumentsContract.getTreeDocumentId(Uri.parse(folderUri));
-            int colon = docId.lastIndexOf(':');
-            String name = colon >= 0 ? docId.substring(colon + 1) : docId;
-            if (!name.isEmpty()) return name;
-        } catch (Exception ignored) { }
-        return "Chosen folder";
     }
 
     // ================= Default browser =================
@@ -2722,19 +2762,6 @@ public class BrowserActivity extends Activity {
                 }
                 cb.onReceiveValue(results);
             }
-        } else if (requestCode == REQ_FOLDER) {
-            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
-                Uri treeUri = data.getData();
-                int flags = data.getFlags()
-                        & (Intent.FLAG_GRANT_READ_URI_PERMISSION
-                            | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
-                try {
-                    getContentResolver().takePersistableUriPermission(treeUri, flags);
-                } catch (Exception ignored) { }
-                getSharedPreferences(BUILDER_PREFS, MODE_PRIVATE).edit().putString(SAVE_FOLDER_KEY, treeUri.toString()).apply();
-                prefs.edit().remove("saveFolderUri").apply();
-                toast("Auto-save folder: " + folderDisplayName());
-            }
         } else if (requestCode == REQ_ROLE) {
             toast(isDefaultBrowser()
                     ? "SP Browser is now the default browser"
@@ -2796,6 +2823,7 @@ public class BrowserActivity extends Activity {
         } else {
             Tab t = activeTab();
             if (t != null && t.web.canGoBack()) {
+                markExpectedHistoryNav(t, -1);
                 t.web.goBack();
             } else {
                 super.onBackPressed();
@@ -2869,6 +2897,161 @@ public class BrowserActivity extends Activity {
         try {
             prefs.edit().putString(key, arr.toString()).apply();
         } catch (Exception ignored) { }
+    }
+
+    // ================= Redirect block =================
+
+    /** User/app ki shuru ki navigation yaad rakho taaki redirect
+     *  block use na roke (address bar, history, bookmark, back/
+     *  forward, retry, session restore, intent fallback). */
+    private void markExpectedNav(Tab t, String url) {
+        if (t == null || url == null) return;
+        t.expectedNavUrl = url;
+        t.expectedNavUntil = System.currentTimeMillis() + 15000;
+    }
+
+    private void markExpectedHistoryNav(Tab t, int delta) {
+        try {
+            android.webkit.WebBackForwardList list =
+                    t.web.copyBackForwardList();
+            int idx = list.getCurrentIndex() + delta;
+            if (idx >= 0 && idx < list.getSize()) {
+                markExpectedNav(t, list.getItemAtIndex(idx).getUrl());
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private boolean isExpectedNav(Tab t, String url) {
+        return t != null && url != null
+                && url.equals(t.expectedNavUrl)
+                && System.currentTimeMillis() <= t.expectedNavUntil;
+    }
+
+    private boolean hasLoadedPage(WebView view) {
+        String current = view == null ? null : view.getUrl();
+        return current != null && (current.startsWith("http://")
+                || current.startsWith("https://"));
+    }
+
+    /** Kya ye bina-tap navigation doosri site par le ja raha hai?
+     *  Same registrable domain, same family (Google/YouTube jaisi),
+     *  aur jaane-pehchane login/payment hosts cross-site nahi maane
+     *  jate — login se wapas aana bhi nahi rukta. Pehla page load
+     *  (current page khaali/about:blank) kabhi nahi rukta. */
+    private boolean isCrossSiteRedirect(WebView view, String targetUrl) {
+        String current = view == null ? null : view.getUrl();
+        if (current == null || (!current.startsWith("http://")
+                && !current.startsWith("https://"))) {
+            return false;
+        }
+        String fromHost = hostOf(current).toLowerCase(Locale.ROOT);
+        String toHost = hostOf(targetUrl).toLowerCase(Locale.ROOT);
+        if (fromHost.isEmpty() || toHost.isEmpty()) return false;
+        if (fromHost.equals(toHost)) return false;
+        String fromDomain = registrableDomain(fromHost);
+        String toDomain = registrableDomain(toHost);
+        if (fromDomain.equals(toDomain)) return false;
+        int fromFamily = familyOf(fromDomain);
+        if (fromFamily > 0 && fromFamily == familyOf(toDomain)) return false;
+        if (isTrustedAuthOrPaymentHost(fromHost)
+                || isTrustedAuthOrPaymentHost(toHost)) {
+            return false;
+        }
+        return true;
+    }
+
+    /** eTLD+1 ka halka andaaza: aam taur par aakhiri 2 hisse,
+     *  co.in / co.uk jaisi do-hisse wali suffix par aakhiri 3. */
+    private static String registrableDomain(String host) {
+        if (host == null || host.isEmpty()) return "";
+        String[] parts = host.split("\\.");
+        if (parts.length <= 2) return host;
+        // IP address: poora host hi pehchan hai.
+        boolean ip = true;
+        for (String part : parts) {
+            if (part.isEmpty()) { ip = false; break; }
+            for (int i = 0; i < part.length(); i++) {
+                if (!Character.isDigit(part.charAt(i))) { ip = false; break; }
+            }
+            if (!ip) break;
+        }
+        if (ip) return host;
+        String tld = parts[parts.length - 1];
+        String sld = parts[parts.length - 2];
+        if (tld.length() == 2 && isSecondLevelSuffix(sld)) {
+            return parts[parts.length - 3] + "." + sld + "." + tld;
+        }
+        return sld + "." + tld;
+    }
+
+    private static boolean isSecondLevelSuffix(String sld) {
+        switch (sld) {
+            case "co": case "com": case "org": case "net": case "ac":
+            case "gov": case "edu": case "mil": case "ind": case "firm":
+            case "gen": case "res": case "nic": case "sch": case "nhs":
+            case "police": case "mod": case "me": case "ltd": case "plc":
+            case "ne": case "or": case "gr": case "go": case "ad": case "ed":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /** Ek hi parivaar ki sites: inke beech redirect aam baat hai. */
+    private static int familyOf(String domain) {
+        switch (domain) {
+            case "google.com": case "google.co.in": case "google.co.uk":
+            case "youtube.com": case "googleusercontent.com":
+            case "gstatic.com": case "googleapis.com":
+                return 1;
+            case "microsoft.com": case "live.com":
+            case "microsoftonline.com": case "office.com":
+            case "outlook.com": case "bing.com": case "windows.net":
+                return 2;
+            case "apple.com": case "icloud.com":
+                return 3;
+            case "facebook.com": case "instagram.com": case "meta.com":
+            case "fb.com": case "messenger.com":
+                return 4;
+            case "amazon.in": case "amazon.com": case "amazon.co.uk":
+            case "amazon.de": case "amazon.co.jp":
+                return 5;
+            case "twitter.com": case "x.com":
+                return 6;
+            default:
+                return 0;
+        }
+    }
+
+    /** Jaane-pehchane login/payment hosts (host ya uska subdomain).
+     *  In par jaana aur in se wapas aana redirect block se bahar hai. */
+    private static final String[] TRUSTED_AUTH_PAYMENT_HOSTS = {
+            "accounts.google.com", "accounts.youtube.com",
+            "login.microsoftonline.com", "login.live.com",
+            "appleid.apple.com", "okta.com", "auth0.com",
+            "onelogin.com", "facebook.com", "github.com",
+            "gitlab.com", "bitbucket.org", "linkedin.com",
+            "razorpay.com", "paytm.com", "paytmpayments.com",
+            "phonepe.com", "cashfree.com", "payu.in", "paypal.com",
+            "stripe.com", "ccavenue.com", "billdesk.com"
+    };
+
+    private static boolean isTrustedAuthOrPaymentHost(String host) {
+        if (host == null || host.isEmpty()) return false;
+        for (String trusted : TRUSTED_AUTH_PAYMENT_HOSTS) {
+            if (host.equals(trusted) || host.endsWith("." + trusted)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Blocked toast, lekin spam na bane: 3 second me ek hi. */
+    private void blockedToast(String message) {
+        long now = System.currentTimeMillis();
+        if (now - lastBlockedToastAt < 3000) return;
+        lastBlockedToastAt = now;
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
     }
 
     // ================= Ad block =================

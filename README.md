@@ -14,6 +14,12 @@ One APK, two icons:
 3. Generated apps keep their own data, cookies and settings. The ⭐ control panel inside each generated app offers night mode, ad block, background play, picture-in-picture, desktop mode, history, app lock and more. The star can be dragged to either edge, where it half-hides.
 4. Auto-save writes each build's HTML, APK and icon to `Downloads/SP WEB OS/<AppName>/`, or to a folder you choose in Settings.
 
+## v6.3.1
+
+- **Web wrappers:** no more HTTP-error toast (the page shows its own message); stronger attachment-download shim (injected at page start and after in-page navigation, blob/data anchors with or without a `download` attribute, `window.open`, save-file picker), with a clear error toast if a download still fails.
+- **SP Browser:** tab bar can be shown or hidden (shown by default); redirect block for automatic cross-site redirects and popup spam (toggle in Settings); switching tabs no longer focuses the address bar or opens the keyboard; new-tab button sits beside a compact refresh button.
+- Auto-save folder is chosen in the Builder only; SP Browser downloads always go to the public Downloads folder.
+
 ## v6.3.0
 
 - **SP Browser** added as a second icon in the same APK: tabs with session restore, blue progress line, history, bookmarks, downloads list, find in page, desktop/night/ad-block modes, default-browser support. No star menu in the browser.
