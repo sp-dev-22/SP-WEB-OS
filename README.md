@@ -14,15 +14,15 @@ One APK, two icons:
 3. Generated apps keep their own data, cookies and settings. The ⭐ control panel inside each generated app offers night mode, ad block, background play, picture-in-picture, desktop mode, history, app lock and more. The star can be dragged to either edge, where it half-hides.
 4. Auto-save writes each build's HTML, APK and icon to `Downloads/SP WEB OS/<AppName>/`, or to a folder you choose in Settings.
 
+## v6.5.0
+
+- **Stable signing:** SP WEB OS is now signed with a fixed release key (the keystore ships AES-encrypted as `release.keystore.enc.b64`; the password is a GitHub Actions secret). Updates install over the previous version and keep your data. One last step: uninstall the old version once before installing v6.5.0, because older builds were signed with throwaway debug keys.
+- **Login Sync Shortcuts removed.** The Shortcuts tab, Home "Create Shortcut" button and SP Browser "Add shortcut" are gone — build a separate-ID APK for a site instead. Old shortcut data is cleaned up on first launch. Builder and SP Browser still run in separate Recent tasks.
+- **Backup export & import:** Builder Settings and the SP Browser menu can export a zip backup and import it back, choosing categories each time — settings, bookmarks, history & open tabs, downloads list, builder data (HTML library, custom icon), login cookies, and web data (site storage & cache, experimental; restart needed after restore). Login cookies are plain text inside the backup file, so keep it private; some session cookies may still expire.
+
 ## v6.4.1
 
 - **Web wrappers:** fixed in-page tab navigation (for example Chats → Feed on sites with a bottom tab bar). The attachment-download shim no longer hooks the page's history, so the site's own router updates the screen immediately. Attachment downloads work as before. Rebuild a generated app with this version to pick up the fix; it installs over the old build.
-
-## v6.4.0
-
-- **Login Sync Shortcuts:** a URL app can now be created as a pinned home-screen shortcut instead of an APK. The shortcut opens inside SP WEB OS with the star menu, gestures, BG play and desktop mode, and shares SP Browser's cookies — log in once in the browser and the shortcut is already logged in. Create one from Home (URL App → Create Shortcut), from SP Browser's menu (Add shortcut), and manage them in the Builder's Shortcuts tab (open, pin, edit, delete).
-- **Shortcut or APK?** Use a **shortcut** for your primary ID on a site (same login as SP Browser, app-like window). Build an **APK** when you want a separate ID on the same site — each generated app keeps its own cookies and login.
-- **Separate tasks:** Builder, SP Browser and every shortcut now run in their own Recent tasks, so opening one never reloads or replaces another.
 
 ## v6.3.1
 

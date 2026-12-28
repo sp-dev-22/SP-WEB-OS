@@ -5,6 +5,9 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -23,17 +26,87 @@ jobs:
         with:
           gradle-version: '8.2'
 
+      - name: Read version
+        run: |
+          VERSION=$(grep -oP "versionName '\K[^']+" builder-app/build.gradle)
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "Version: $VERSION"
+
+      # Template APK builder ke andar asset bankar jaata hai; generated
+      # webndroids phone par embedded key se sign hote hain, isliye
+      # template ka debug build hi kaafi hai.
       - name: Build template APK (Web App shell)
         run: gradle :template-app:assembleDebug --stacktrace
 
       - name: Embed template into builder app
         run: cp template-app/build/outputs/apk/debug/template-app-debug.apk builder-app/src/main/assets/template.apk
 
-      - name: Build SP WEB OS (builder) APK
-        run: gradle :builder-app:assembleDebug --stacktrace
+      # Stable signing (v6.5.0 se): release.keystore.enc.b64 repo me
+      # AES-encrypted hai; decryption password KEYSTORE_ENC_PASSWORD
+      # secret hai aur wahi password keystore bhi kholta hai. Plain
+      # keystore/password kabhi commit mat karo. Secret na ho to build
+      # yahin ruk jaata hai — galat signature wala APK release nahi hoga.
+      - name: Restore stable signing keystore
+        env:
+          KEYSTORE_ENC_PASSWORD: ${{ secrets.KEYSTORE_ENC_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_ENC_PASSWORD" ]; then
+            echo "::error::KEYSTORE_ENC_PASSWORD secret is missing. Add it in repo Settings > Secrets and variables > Actions, then re-run."
+            exit 1
+          fi
+          base64 -d release.keystore.enc.b64 | openssl enc -d -aes-256-cbc \
+            -pbkdf2 -iter 200000 -out "$RUNNER_TEMP/release.keystore" \
+            -pass pass:"$KEYSTORE_ENC_PASSWORD"
+          echo "KEYSTORE_FILE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+          echo "KEYSTORE_PASSWORD=$KEYSTORE_ENC_PASSWORD" >> "$GITHUB_ENV"
+          echo "KEY_ALIAS=spwebos" >> "$GITHUB_ENV"
+          echo "KEY_PASSWORD=$KEYSTORE_ENC_PASSWORD" >> "$GITHUB_ENV"
+          echo "Stable signing: configured"
+
+      - name: Build SP WEB OS (builder) signed release APK
+        run: gradle :builder-app:assembleRelease --stacktrace
+
+      - name: Verify APK signature and package
+        run: |
+          APK=$(ls builder-app/build/outputs/apk/release/*.apk | head -1)
+          echo "APK: $APK"
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$APKSIGNER" verify --print-certs "$APK" | tee /tmp/certs.txt
+          # Expected release certificate (public fingerprint, v6.5.0 se fixed)
+          grep -qi "fbee7dc55fb0f28d1d7a984cc3eacc9cf5faf841f48215042496c26dac99f792" /tmp/certs.txt \
+            || { echo "::error::APK certificate does not match the stable release key"; exit 1; }
+          AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt | sort -V | tail -1)
+          "$AAPT" dump badging "$APK" | head -1
+          cp "$APK" "SP-WEB-OS-v$VERSION.apk"
+          ls -lh "SP-WEB-OS-v$VERSION.apk"
 
       - name: Upload SP WEB OS APK
         uses: actions/upload-artifact@v4
         with:
           name: SP-WEB-OS-APK
-          path: builder-app/build/outputs/apk/debug/builder-app-debug.apk
+          path: SP-WEB-OS-v*.apk
+          if-no-files-found: error
+
+      # Release tabhi banta/update hota hai jab commit message me
+      # [release] ho. Tag usi commit par rehta hai; dobara [release]
+      # push karne se asset aur tag dono naye commit par aa jaate hain.
+      - name: Create or update GitHub release
+        if: contains(github.event.head_commit.message, '[release]')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v$VERSION"
+          NOTES="SP WEB OS $TAG — stable signing, Login Sync Shortcuts removed, backup export/import with selectable categories. Note: v6.5.0 is signed with the new stable key, so uninstall the old version once before installing this one. Later updates will install over the top and keep your data."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "SP-WEB-OS-v$VERSION.apk" --clobber
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG" \
+              -f sha="$GITHUB_SHA" -F force=true >/dev/null
+            echo "Release $TAG updated"
+          else
+            gh release create "$TAG" "SP-WEB-OS-v$VERSION.apk" \
+              --target "$GITHUB_SHA" --title "SP WEB OS $TAG" \
+              --notes "$NOTES" --latest
+            echo "Release $TAG created"
+          fi
+          gh release view "$TAG" --json tagName,isLatest,assets \
+            --jq '{tag:.tagName, latest:.isLatest, assets:[.assets[]|{name,size}]}'

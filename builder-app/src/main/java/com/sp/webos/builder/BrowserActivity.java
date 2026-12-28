@@ -135,6 +135,9 @@ public class BrowserActivity extends Activity {
 
     private SharedPreferences prefs;
     private boolean desktopMode;
+    // Backup import ke baad recreate par purana session imported
+    // session ko overwrite na kare, isliye ek baar save roko.
+    private boolean suppressSessionSave;
     private boolean nightMode;
     private boolean adBlock = true;
     private boolean showTabBar = true;
@@ -880,6 +883,7 @@ public class BrowserActivity extends Activity {
     }
 
     private void saveSession() {
+        if (suppressSessionSave) return;
         try {
             Tab active = activeTab();
             if (active != null && active.web.getParent() != null) {
@@ -1706,15 +1710,17 @@ public class BrowserActivity extends Activity {
                 closeSheet();
             });
         }
-        if (hasPage) {
-            addMenuRow(col, "Add shortcut", () -> {
-                closeSheet();
-                addShortcutForCurrentPage();
-            });
-        }
         addMenuRow(col, "History", this::showHistorySheet);
         addMenuRow(col, "Bookmarks", this::showBookmarksSheet);
         addMenuRow(col, "Downloads", this::showDownloadsSheet);
+        addMenuRow(col, "Export backup", () -> {
+            closeSheet();
+            BackupManager.showExportDialog(this);
+        });
+        addMenuRow(col, "Import backup", () -> {
+            closeSheet();
+            BackupManager.showImportPicker(this);
+        });
         addMenuRow(col, "Find in page", () -> {
             closeSheet();
             openFind();
@@ -1751,28 +1757,6 @@ public class BrowserActivity extends Activity {
         });
         addMenuRow(col, "Settings", this::showSettingsSheet);
         showSheet("Menu", col);
-    }
-
-    /** Current page ka Login Sync Shortcut banao (v6.4): Builder ki
-     *  Shortcuts list me judta hai aur home screen par pin hota hai.
-     *  Login isi APK ka hai, isliye shortcut me bhi wahi milega. */
-    private void addShortcutForCurrentPage() {
-        Tab t = activeTab();
-        if (t == null || t.url == null || !t.url.startsWith("http")) {
-            toast("Open a website first");
-            return;
-        }
-        String name = t.title == null ? "" : t.title.trim();
-        if (name.isEmpty()) name = ShortcutStore.hostOf(t.url);
-        if (name.length() > 30) name = name.substring(0, 30).trim();
-        ShortcutStore.Item it = new ShortcutStore.Item();
-        it.id = ShortcutStore.newId();
-        it.name = name;
-        it.url = t.url;
-        ShortcutStore.upsert(this, it);
-        toast("Shortcut added: " + name);
-        ShortcutStore.fetchFaviconAsync(getApplicationContext(), it, () ->
-                runOnUiThread(() -> ShortcutStore.requestPin(this, it)));
     }
 
     private void showSettingsSheet() {
@@ -2754,6 +2738,13 @@ public class BrowserActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (BackupManager.handleResult(this, requestCode, resultCode, data,
+                () -> {
+                    suppressSessionSave = true;
+                    recreate();
+                })) {
+            return;
+        }
         if (requestCode == REQ_FILE_CHOOSER) {
             ValueCallback<Uri[]> cb = filePathCallback;
             filePathCallback = null;
