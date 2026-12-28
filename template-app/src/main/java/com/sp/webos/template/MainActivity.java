@@ -337,11 +337,13 @@ public class MainActivity extends Activity {
             public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
                 super.doUpdateVisitedHistory(view, url, isReload);
                 if (pHist && !isReload) recordHistory(url, view.getTitle());
-                // v6.3.1: SPA navigation (pushState/replaceState se
-                // URL badla, page reload nahi hua) ke baad bhi shim
+                // v6.3.1: in-page navigation ke baad bhi shim
                 // dobara check karo — guard ek hi document me
-                // duplicate nahi lagne deta, aur site ne hooks
-                // badal diye hon to repair ho jate hain.
+                // duplicate nahi lagne deta, aur site ne download
+                // hooks badal diye hon to repair ho jate hain.
+                // v6.4.1: shim page ki history ko bilkul nahi
+                // chhoota — site ka apna router bina rukawat chalta
+                // hai (Chats se Feed jaisi tab navigation theek).
                 injectDownloadShim(view);
             }
 
@@ -912,10 +914,13 @@ public class MainActivity extends Activity {
      *     chupchaap fail kabhi nahi.
      *  Guard document se bandha hai: naye document me shim phir
      *  lagta hai, ek hi document me duplicate nahi hota, aur
-     *  SPA navigation / dobara injection par site ke badle hue
-     *  hooks repair ho jate hain (registry aur click listener
-     *  dobara nahi bante). Injection onPageStarted,
-     *  doUpdateVisitedHistory aur onPageFinished — teeno par. */
+     *  dobara injection par site ke badle hue download hooks
+     *  repair ho jate hain (registry aur click listener dobara
+     *  nahi bante). Injection onPageStarted,
+     *  doUpdateVisitedHistory aur onPageFinished — teeno par.
+     *  v6.4.1: shim page ki history ko bilkul nahi chhoota —
+     *  pehle ke history hooks site ke router ko bypass karke
+     *  in-page tab navigation (Chats se Feed) tod dete the. */
     private void injectDownloadShim(WebView view) {
         if (view == null) return;
         String js = "(function(){try{"
@@ -925,8 +930,6 @@ public class MainActivity extends Activity {
             + "var origCo=URL.createObjectURL.bind(URL);"
             + "var origRo=URL.revokeObjectURL.bind(URL);"
             + "var origOpen=window.open;"
-            + "var origPush=null,origReplace=null;"
-            + "try{origPush=history.pushState;origReplace=history.replaceState;}catch(e){}"
             + "function errText(e){return e&&e.message?String(e.message):String(e);}"
             + "function fail(e){var m=errText(e);try{e.__spToasted=1;}catch(x){}try{SpWebOS.toast('❌ Download failed: '+m);}catch(x){}return m;}"
             + "function failPromise(e){fail(e);return Promise.reject(e instanceof Error?e:new Error(errText(e)));}"
@@ -1186,16 +1189,6 @@ public class MainActivity extends Activity {
             + "function myRo(u){"
             + "  try{origRo(u);}catch(e){}"
             + "}"
-            + "function myPush(){"
-            + "  var r=origPush.apply(history,arguments);"
-            + "  try{installHooks();}catch(e){}"
-            + "  return r;"
-            + "}"
-            + "function myReplace(){"
-            + "  var r=origReplace.apply(history,arguments);"
-            + "  try{installHooks();}catch(e){}"
-            + "  return r;"
-            + "}"
             + "function installHooks(){"
             + "  URL.createObjectURL=myCo;"
             + "  URL.revokeObjectURL=myRo;"
@@ -1204,14 +1197,8 @@ public class MainActivity extends Activity {
             + "  window.__spSaveBlob=saveBlob;"
             + "  window.__spBlobToBridge=blobToBridge;"
             + "  window.__spDlShim=1;"
-            + "  try{"
-            + "    if(origPush)history.pushState=myPush;"
-            + "    if(origReplace)history.replaceState=myReplace;"
-            + "  }catch(e){}"
             + "}"
             + "document.addEventListener('click',onClick,true);"
-            + "try{window.addEventListener('popstate',function(){try{installHooks();}catch(e){}});}catch(e){}"
-            + "try{window.addEventListener('hashchange',function(){try{installHooks();}catch(e){}});}catch(e){}"
             + "installHooks();"
             + "window.__spDlShimState={doc:document,repair:installHooks};"
             + "}catch(e){try{SpWebOS.toast('❌ Download failed: download helper could not start: '+(e&&e.message?e.message:e));}catch(x){}}})();";
