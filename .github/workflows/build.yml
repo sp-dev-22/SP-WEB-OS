@@ -108,5 +108,5 @@ jobs:
               --notes "$NOTES" --latest
             echo "Release $TAG created"
           fi
-          gh release view "$TAG" --json tagName,isLatest,assets \
-            --jq '{tag:.tagName, latest:.isLatest, assets:[.assets[]|{name,size}]}'
+          gh release view "$TAG" --json tagName,assets \
+            --jq '{tag:.tagName, assets:[.assets[]|{name,size}]}'
