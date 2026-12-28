@@ -10,8 +10,33 @@ android {
         applicationId 'com.sp.webos'
         minSdk 26
         targetSdk 34
-        versionCode 6
-        versionName '6.4.1'
+        versionCode 7
+        versionName '6.5.0'
+    }
+
+    // Stable signing (v6.5.0): CI decrypts release.keystore.enc.b64
+    // (repo root) with the KEYSTORE_ENC_PASSWORD secret and passes the
+    // keystore through env vars. The same password opens the keystore.
+    // Never commit the plain keystore or any password. Without env
+    // vars (local dev) the release build stays unsigned.
+    signingConfigs {
+        release {
+            def ksFile = System.getenv('KEYSTORE_FILE')
+            if (ksFile) {
+                storeFile file(ksFile)
+                storePassword System.getenv('KEYSTORE_PASSWORD')
+                keyAlias System.getenv('KEY_ALIAS')
+                keyPassword System.getenv('KEY_PASSWORD')
+            }
+        }
+    }
+    buildTypes {
+        release {
+            if (System.getenv('KEYSTORE_FILE')) {
+                signingConfig signingConfigs.release
+            }
+            minifyEnabled false
+        }
     }
 }
 
