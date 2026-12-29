@@ -39,7 +39,7 @@ import java.util.zip.ZipOutputStream;
  *
  * Categories:
  *  - settings:  Builder prefs (dark mode, auto-save, folder, app type)
- *               + Browser prefs (desktop/night/ad-block/tab bar/redirect)
+ *               + Browser prefs (desktop/night/ad-block/tab bar/redirect/zoom)
  *  - bookmarks: sp_browser "bookmarks"
  *  - history:   sp_browser "history" + "session" (open tabs)
  *  - downloads: sp_browser "downloads" list
@@ -187,7 +187,7 @@ final class BackupManager {
                     o.put("browser", prefsToJson(act, BROWSER_PREFS,
                             new String[]{"desktop", "night", "adblock",
                                     "showTabBar", "redirectBlock",
-                                    "notifyAsked"}));
+                                    "defaultZoom", "notifyAsked"}));
                     writeEntry(zip, "data/settings.json",
                             o.toString().getBytes(StandardCharsets.UTF_8));
                 }
