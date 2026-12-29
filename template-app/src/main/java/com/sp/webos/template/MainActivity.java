@@ -126,6 +126,9 @@ public class MainActivity extends Activity {
     // ---- Panel ki LIVE haalat (sp_panel prefs ke mirror fields) ----
     private static final String PANEL_PREFS = "sp_panel";
     private boolean pNight, pFull, pBg, pPip, pAd, pGest, pHist, pDesk;
+    // v6.5.1: lambi neend ke baad resume par soft reload (default OFF).
+    private boolean pWakeRefresh;
+    private long pausedAt;
     private String defaultUa;
     private boolean inPip;
     private boolean bgServiceOn;
@@ -1942,6 +1945,20 @@ public class MainActivity extends Activity {
         });
         btns.add(bDesk);
 
+        // v6.5.1 wake-up: ON ho to lambi neend (60s+) ke baad
+        // resume par page soft reload hota hai. Default OFF hai
+        // taaki typed text na ude; OFF me bhi page ko jagane wale
+        // events (visibility/focus/online) hamesha jaate hain.
+        Button bWake = panelButton("🔄 Refresh on resume"
+                + (pWakeRefresh ? " • ON" : ""));
+        stylePanelToggle(bWake, pWakeRefresh);
+        bWake.setOnClickListener(v -> {
+            pWakeRefresh = !pWakeRefresh;
+            savePanelState();
+            refreshPanelButtons();
+        });
+        btns.add(bWake);
+
         // v6.3: browser bar gaya, uski jagah panel me Reload aur
         // Home (Home purana session saaf karke shuruaati page kholta hai).
         Button bReload = panelButton("↻ Reload");
@@ -2230,6 +2247,7 @@ public class MainActivity extends Activity {
                     .putBoolean("gest", gest)
                     .putBoolean("hist", hist)
                     .putBoolean("desk", desk)
+                    .putBoolean("wakeRefresh", false)
                     .putBoolean("lock", false)
                     .putString("pin_hash", "")
                     .apply();
@@ -2246,6 +2264,7 @@ public class MainActivity extends Activity {
         pGest = sp.getBoolean("gest", false);
         pHist = sp.getBoolean("hist", false);
         pDesk = sp.getBoolean("desk", false);
+        pWakeRefresh = sp.getBoolean("wakeRefresh", false);
         // v6.2: scripts hamesha ke liye hat gaye — purani saved
         // script haalat bhi saaf kar do.
         if (sp.contains("applied") || sp.contains("user_scripts")
@@ -2274,6 +2293,7 @@ public class MainActivity extends Activity {
                     .putBoolean("gest", pGest)
                     .putBoolean("hist", pHist)
                     .putBoolean("desk", pDesk)
+                    .putBoolean("wakeRefresh", pWakeRefresh)
                     .putBoolean("lock", pLock)
                     .putString("pin_hash", pPinHash == null ? "" : pPinHash)
                     .apply();
@@ -2857,6 +2877,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        pausedAt = System.currentTimeMillis();
         // v6.3: session + cookies save — app mare to bhi wahi page,
         // history, scroll aur login wapas milein.
         saveSession();
@@ -2887,6 +2908,36 @@ public class MainActivity extends Activity {
         backgroundAt = 0;
         try { webView.onResume(); } catch (Exception ignored) { }
         if (pFull) applyImmersive();
+        // v6.5.1 wake-up fix: lambi neend (background/screen-off)
+        // ke baad live site (Muse chat jaisi) ka connection stale
+        // ho jata tha — thinking ruk jati thi, approval card
+        // refresh/tab-change par hi dikhta tha. Page ko jagao
+        // (visibility/focus/online/pageshow) taaki site reconnect
+        // kar sake. Refresh on resume ON ho aur BG Play OFF ho to
+        // soft reload bhi; BG Play ON walo ka media nahi rukta.
+        if (pausedAt > 0
+                && System.currentTimeMillis() - pausedAt > 60000
+                && webView != null && !sessionLocked) {
+            wakePage();
+            if (pWakeRefresh && !pBg && customView == null) {
+                try { webView.reload(); } catch (Exception ignored) { }
+            }
+        }
+        pausedAt = 0;
+    }
+
+    /** Page ko jagane wale events — refresh NAHI hota, typed
+     *  text aur scroll bache rehte hain. */
+    private void wakePage() {
+        try {
+            webView.evaluateJavascript(
+                    "(function(){try{"
+                    + "document.dispatchEvent(new Event('visibilitychange'));"
+                    + "window.dispatchEvent(new Event('focus'));"
+                    + "window.dispatchEvent(new Event('online'));"
+                    + "window.dispatchEvent(new Event('pageshow'));"
+                    + "}catch(e){}})();", null);
+        } catch (Exception ignored) { }
     }
 
     @Override
