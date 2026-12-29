@@ -107,9 +107,24 @@ public class BrowserActivity extends Activity {
     private static final int REQ_ROLE = 2006;
     private static final int REQ_STORAGE = 2007;
 
+    // v6.5.1: taaza desktop Chrome UA. Sirf UA kaafi nahi tha —
+    // WhatsApp Web jaise site chhoti screen width (innerWidth) aur
+    // navigator signals (platform/touch/userAgentData.mobile) dekh
+    // kar bhi mobile landing par rok dete the. Isliye desktop mode
+    // me page ko ~980 CSS px chaudi layout width par fit kiya jata
+    // hai (initial scale chhota) aur desktop signals inject hote
+    // hain — dekho setDesktopMode() + injectDesktopSignals().
     private static final String DESKTOP_UA =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
-            + "Chrome/120.0.0.0 Safari/537.36";
+            + "Chrome/131.0.0.0 Safari/537.36";
+    private static final int DESKTOP_LAYOUT_WIDTH = 980;
+    // Zoom ke kadam (percent). Menu ke + / - inhi par chalte hain.
+    private static final int[] ZOOM_STEPS =
+            {50, 75, 90, 100, 110, 125, 150, 175, 200};
+    private static final int ZOOM_MIN = 50;
+    private static final int ZOOM_MAX = 200;
+    // Wake-up: itni der background ke baad resume par page jagao.
+    private static final long WAKE_AFTER_MS = 60000;
 
     private static final int ACCENT = 0xFF1E88E5; // neeli progress line / active tab
 
@@ -131,10 +146,21 @@ public class BrowserActivity extends Activity {
         // forward, retry, session restore) — redirect block ise na roke.
         String expectedNavUrl;
         long expectedNavUntil;
+        // v6.5.1: is tab ka apna zoom (percent). Naya tab default
+        // zoom se shuru hota hai; session me save rehta hai.
+        int zoom = 100;
+        // Desktop mode badla par tab peeche tha — switch par reload.
+        boolean desktopDirty;
+        // Tab peeche kab gaya (wake-up ke liye) aur pinch-zoom kab
+        // se ginna hai (page load ke fit-scale ko zoom na samjho).
+        long pausedAt;
+        long zoomCaptureAfter;
     }
 
     private SharedPreferences prefs;
     private boolean desktopMode;
+    private int defaultZoom = 100;
+    private long backgroundAt;
     // Backup import ke baad recreate par purana session imported
     // session ko overwrite na kare, isliye ek baar save roko.
     private boolean suppressSessionSave;
@@ -190,6 +216,7 @@ public class BrowserActivity extends Activity {
         super.onCreate(savedInstanceState);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         desktopMode = prefs.getBoolean("desktop", false);
+        defaultZoom = clampZoom(prefs.getInt("defaultZoom", 100));
         nightMode = prefs.getBoolean("night", false);
         adBlock = prefs.getBoolean("adblock", true);
         showTabBar = prefs.getBoolean("showTabBar", true);
@@ -658,6 +685,7 @@ public class BrowserActivity extends Activity {
             return null;
         }
         final Tab t = new Tab();
+        t.zoom = defaultZoom;
         t.web = buildWebView(t);
         if (url != null && !url.isEmpty()) {
             t.url = url;
@@ -689,6 +717,7 @@ public class BrowserActivity extends Activity {
         Tab old = activeTab();
         if (old != null && old.web.getParent() != null) {
             old.scrollY = old.web.getScrollY();
+            old.pausedAt = System.currentTimeMillis();
             webFrame.removeView(old.web);
             try { old.web.onPause(); } catch (Exception ignored) { }
         }
@@ -701,6 +730,20 @@ public class BrowserActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
         try { t.web.onResume(); } catch (Exception ignored) { }
+        if (t.desktopDirty && t.pendingUrl == null && !isNewTab(t)) {
+            // Desktop mode peeche wale tab par badla tha — ab naye
+            // mode (UA + layout width) ke saath reload karo.
+            t.desktopDirty = false;
+            applyTabScale(t);
+            t.web.reload();
+        } else if (t.pausedAt > 0
+                && System.currentTimeMillis() - t.pausedAt > WAKE_AFTER_MS
+                && t.pendingUrl == null && !isNewTab(t)) {
+            // Lambi der peeche raha tab: live site ka connection
+            // stale ho sakta hai — page ko jagao (refresh nahi).
+            wakePage(t.web);
+        }
+        t.pausedAt = 0;
         if (t.pendingUrl != null) {
             String url = t.pendingUrl;
             t.pendingUrl = null;
@@ -776,6 +819,9 @@ public class BrowserActivity extends Activity {
         t.progress = 0;
         t.errorUrl = null;
         t.errorMsg = null;
+        t.zoom = defaultZoom;
+        t.desktopDirty = false;
+        applyTabScale(t);
         try {
             t.web.stopLoading();
             markExpectedNav(t, "about:blank");
@@ -867,6 +913,8 @@ public class BrowserActivity extends Activity {
                         Tab t = createTab(url);
                         if (t == null) break;
                         t.title = e.optString("title", "");
+                        t.zoom = clampZoom(e.optInt("zoom", defaultZoom));
+                        applyTabScale(t);
                         t.pendingScroll = e.optInt("scroll", 0);
                         t.scrollY = t.pendingScroll;
                     }
@@ -896,6 +944,7 @@ public class BrowserActivity extends Activity {
                 e.put("url", url == null ? "" : url);
                 e.put("title", t.title == null ? "" : t.title);
                 e.put("scroll", t.scrollY);
+                e.put("zoom", t.zoom);
                 arr.put(e);
             }
             JSONObject obj = new JSONObject();
@@ -932,7 +981,12 @@ public class BrowserActivity extends Activity {
         s.setDisplayZoomControls(false);
         s.setLoadsImagesAutomatically(true);
         s.setDefaultTextEncodingName("UTF-8");
+        // v6.5.1 zoom: page scale (Chrome jaisa), text-only nahi.
+        // Asli scale applyTabScale() lagata hai (desktop fit ke
+        // saath); yahan shuruaati haalat de do taaki pehla load
+        // sahi scale par ho.
         s.setTextZoom(100);
+        web.setInitialScale(effectiveScalePercent(t));
         if (Build.VERSION.SDK_INT >= 26) s.setSafeBrowsingEnabled(true);
         s.setUserAgentString(desktopMode ? DESKTOP_UA : defaultUa);
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, true);
@@ -1045,6 +1099,7 @@ public class BrowserActivity extends Activity {
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 super.onPageStarted(view, url, favicon);
+                if (desktopMode) injectDesktopSignals(view);
                 if (url != null && !"about:blank".equals(url)) {
                     t.url = url;
                     t.errorUrl = null;
@@ -1082,6 +1137,10 @@ public class BrowserActivity extends Activity {
                     recordHistory(url, t.title);
                 }
                 injectDownloadShim(view);
+                if (desktopMode) injectDesktopSignals(view);
+                // Load ke fit-scale ko pinch zoom na ginno — thodi
+                // der baad se scale badlav tab ke zoom me save hoga.
+                t.zoomCaptureAfter = System.currentTimeMillis() + 1500;
                 if (nightMode && Build.VERSION.SDK_INT < 29) {
                     applyNightCss(view, true);
                 }
@@ -1094,6 +1153,29 @@ public class BrowserActivity extends Activity {
                 rebuildTabStrip();
                 if (t == activeTab()) updateChrome();
                 saveSession();
+            }
+
+            @Override
+            public void onScaleChanged(WebView view, float oldScale,
+                                       float newScale) {
+                super.onScaleChanged(view, oldScale, newScale);
+                // Pinch zoom ko tab ke zoom me yaad rakho (session
+                // ke saath bachega). Desktop fit-scale ke hisaab se
+                // relative percent nikalo, taaki menu ka % sahi rahe.
+                if (t.loading || newScale <= 0
+                        || System.currentTimeMillis() < t.zoomCaptureAfter) {
+                    return;
+                }
+                int base = desktopMode ? desktopFitPercent() : 100;
+                float density = getResources()
+                        .getDisplayMetrics().density;
+                if (density <= 0) density = 1f;
+                int z = clampZoom(Math.round(
+                        newScale * 10000f / (base * density)));
+                if (z != t.zoom) {
+                    t.zoom = z;
+                    saveSession();
+                }
             }
 
             @Override
@@ -1725,6 +1807,12 @@ public class BrowserActivity extends Activity {
             closeSheet();
             openFind();
         });
+        if (hasPage) {
+            addZoomRow(col, "Zoom", t.zoom,
+                    () -> { stepTabZoom(t, -1); showMenuSheet(); },
+                    () -> { stepTabZoom(t, 1); showMenuSheet(); },
+                    () -> { setTabZoom(t, 100); showMenuSheet(); });
+        }
         addMenuRow(col, "Desktop mode: " + onOff(desktopMode), () -> {
             setDesktopMode(!desktopMode);
             showMenuSheet();
@@ -1761,6 +1849,10 @@ public class BrowserActivity extends Activity {
 
     private void showSettingsSheet() {
         LinearLayout col = sheetColumn();
+        addZoomRow(col, "Default zoom (new tabs)", defaultZoom,
+                () -> { stepDefaultZoom(-1); showSettingsSheet(); },
+                () -> { stepDefaultZoom(1); showSettingsSheet(); },
+                () -> { setDefaultZoom(100); showSettingsSheet(); });
         addMenuRow(col, "Desktop mode: " + onOff(desktopMode), () -> {
             setDesktopMode(!desktopMode);
             showSettingsSheet();
@@ -1975,16 +2067,211 @@ public class BrowserActivity extends Activity {
         showSheet("Bookmarks", col);
     }
 
+    // ================= Zoom (v6.5.1) =================
+
+    private static int clampZoom(int z) {
+        return Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, z));
+    }
+
+    /** Desktop mode me page ~980 CSS px chauda layout le, isliye
+     *  fit scale screen width ke hisaab se chhota rakho. Phone par
+     *  ~360 CSS px screen => ~37% scale => innerWidth ~980. */
+    private int desktopFitPercent() {
+        float density = getResources().getDisplayMetrics().density;
+        float cssWidth = density > 0
+                ? getResources().getDisplayMetrics().widthPixels / density
+                : 360f;
+        int fit = Math.round(cssWidth * 100f / DESKTOP_LAYOUT_WIDTH);
+        return Math.max(25, Math.min(60, fit));
+    }
+
+    /** Tab par lagne wala asal page scale (percent).
+     *  setInitialScale density ko nahi ginata, isliye CSS-percent
+     *  ko density se guna karna padta hai — warna 100% zoom par
+     *  bhi page aadha (tablet jaisa) dikhega. Mobile me tab ka
+     *  zoom, desktop me fit-scale x zoom, dono density ke saath. */
+    private int effectiveScalePercent(Tab t) {
+        int z = clampZoom(t.zoom);
+        float density = getResources().getDisplayMetrics().density;
+        if (density <= 0) density = 1f;
+        // Mobile + 100% = purana default vyavhaar (overview fit)
+        // bilkul waisa hi rahe, isliye initial scale 0 (default).
+        if (!desktopMode && z == 100) return 0;
+        float cssPercent = desktopMode
+                ? desktopFitPercent() * z / 100f : z;
+        return Math.max(10, Math.min(600,
+                Math.round(cssPercent * density)));
+    }
+
+    /** Agle load ke liye initial scale pakka karo. */
+    private void applyTabScale(Tab t) {
+        try { t.web.setInitialScale(effectiveScalePercent(t)); }
+        catch (Exception ignored) { }
+    }
+
+    /** Chalte page par zoom badlo (zoomBy) + agle load ka scale. */
+    private void setTabZoom(Tab t, int percent) {
+        int target = clampZoom(percent);
+        if (target == t.zoom) return;
+        float factor = (float) target / (float) t.zoom;
+        t.zoom = target;
+        // zoomBy se onScaleChanged bhi chalega; use pinch samajh
+        // kar dobara na ginne ke liye capture thodi der roko.
+        t.zoomCaptureAfter = System.currentTimeMillis() + 800;
+        try { t.web.zoomBy(factor); } catch (Exception ignored) { }
+        applyTabScale(t);
+        saveSession();
+    }
+
+    private void stepTabZoom(Tab t, int dir) {
+        setTabZoom(t, nextZoomStep(t.zoom, dir));
+    }
+
+    private void setDefaultZoom(int percent) {
+        defaultZoom = clampZoom(percent);
+        prefs.edit().putInt("defaultZoom", defaultZoom).apply();
+        toast("Default zoom " + defaultZoom + "% (new tabs)");
+    }
+
+    private void stepDefaultZoom(int dir) {
+        setDefaultZoom(nextZoomStep(defaultZoom, dir));
+    }
+
+    private static int nextZoomStep(int current, int dir) {
+        if (dir > 0) {
+            for (int step : ZOOM_STEPS) if (step > current) return step;
+            return ZOOM_MAX;
+        }
+        for (int i = ZOOM_STEPS.length - 1; i >= 0; i--) {
+            if (ZOOM_STEPS[i] < current) return ZOOM_STEPS[i];
+        }
+        return ZOOM_MIN;
+    }
+
+    /** Zoom wali patti: label + maujooda %, phir - / + / Reset. */
+    private void addZoomRow(LinearLayout col, String label, int percent,
+                            Runnable onMinus, Runnable onPlus,
+                            Runnable onReset) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(14), dp(8), dp(8), dp(8));
+        row.setBackground(rounded(buttonColor(), 10));
+
+        TextView text = new TextView(this);
+        text.setText(label + ": " + percent + "%");
+        text.setTextSize(15);
+        text.setTextColor(textColor());
+        row.addView(text, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        row.addView(zoomButton("−", "Zoom out", onMinus));
+        row.addView(zoomButton("+", "Zoom in", onPlus));
+        Button reset = zoomButton("Reset", "Reset zoom", onReset);
+        reset.setTextSize(13);
+        row.addView(reset);
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(6);
+        col.addView(row, lp);
+    }
+
+    private Button zoomButton(String label, String description,
+                              Runnable action) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextSize(16);
+        b.setMinWidth(0);
+        b.setMinHeight(0);
+        b.setPadding(dp(14), dp(6), dp(14), dp(6));
+        b.setTextColor(textColor());
+        b.setBackground(rounded(fieldColor(), 8));
+        b.setContentDescription(description);
+        b.setOnClickListener(v -> action.run());
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.leftMargin = dp(6);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    /** Desktop signals: kuch site UA ke saath-saath ye bhi padhti
+     *  hain aur mobile samajh kar landing page dikha deti hain.
+     *  Sirf desktop mode me, har koshish alag try me — koi signal
+     *  na badle to bhi page tootta nahi. */
+    private void injectDesktopSignals(WebView view) {
+        try {
+            view.evaluateJavascript(
+                    "(function(){try{"
+                    + "var def=function(o,k,v){try{Object.defineProperty(o,k,"
+                    + "{get:function(){return v;},configurable:true});}catch(e){}};"
+                    + "def(navigator,'platform','Linux x86_64');"
+                    + "def(navigator,'maxTouchPoints',0);"
+                    + "try{delete window.ontouchstart;}catch(e){}"
+                    + "var brands=[{brand:'Chromium',version:'131'},"
+                    + "{brand:'Google Chrome',version:'131'},"
+                    + "{brand:'Not_A Brand',version:'24'}];"
+                    + "var uaData={brands:brands,mobile:false,"
+                    + "platform:'Linux',"
+                    + "getHighEntropyValues:function(hints){"
+                    + "return Promise.resolve({architecture:'x86',"
+                    + "bitness:'64',brands:brands,fullVersionList:brands,"
+                    + "mobile:false,model:'',platform:'Linux',"
+                    + "platformVersion:'6.8.0',uaFullVersion:'131.0.0.0',"
+                    + "wow64:false});},"
+                    + "toJSON:function(){return{brands:brands,mobile:false,"
+                    + "platform:'Linux'};}};"
+                    + "def(navigator,'userAgentData',uaData);"
+                    + "}catch(e){}})();", null);
+        } catch (Exception ignored) { }
+    }
+
+    /** Lambi neend ke baad page ko jagao: live site (chat jaisi)
+     *  ka connection stale ho jata hai aur naya content refresh
+     *  par hi dikhta hai. Ye events site ko reconnect ka mauka
+     *  dete hain — page refresh NAHI hota, typed text bacha rehta
+     *  hai. */
+    private void wakePage(WebView view) {
+        if (view == null) return;
+        try {
+            view.evaluateJavascript(
+                    "(function(){try{"
+                    + "document.dispatchEvent(new Event('visibilitychange'));"
+                    + "window.dispatchEvent(new Event('focus'));"
+                    + "window.dispatchEvent(new Event('online'));"
+                    + "window.dispatchEvent(new Event('pageshow'));"
+                    + "}catch(e){}})();", null);
+        } catch (Exception ignored) { }
+    }
+
     // ================= Toggles =================
 
     private void setDesktopMode(boolean on) {
         desktopMode = on;
         prefs.edit().putBoolean("desktop", on).apply();
+        Tab active = activeTab();
         for (Tab t : tabs) {
-            t.web.getSettings().setUserAgentString(on ? DESKTOP_UA : defaultUa);
+            t.web.getSettings().setUserAgentString(
+                    on ? DESKTOP_UA : defaultUa);
+            // Wide viewport + overview: desktop layout width fit
+            // ho; mobile par bhi yahi purana vyavhaar tha.
+            t.web.getSettings().setUseWideViewPort(true);
+            t.web.getSettings().setLoadWithOverviewMode(true);
+            applyTabScale(t);
+            if (t != active && !isNewTab(t) && t.pendingUrl == null) {
+                // Peeche wala tab abhi reload nahi — switch par
+                // naye mode me reload hoga (switchTab dekho).
+                t.desktopDirty = true;
+            }
         }
-        Tab t = activeTab();
-        if (t != null && !isNewTab(t)) t.web.reload();
+        if (active != null && !isNewTab(active)) {
+            active.desktopDirty = false;
+            active.web.reload();
+        }
         toast("Desktop mode " + onOff(on));
     }
 
@@ -2793,6 +3080,7 @@ public class BrowserActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        backgroundAt = System.currentTimeMillis();
         saveSession();
         try { CookieManager.getInstance().flush(); } catch (Exception ignored) { }
         Tab t = activeTab();
@@ -2807,8 +3095,17 @@ public class BrowserActivity extends Activity {
         Tab t = activeTab();
         if (t != null) {
             try { t.web.onResume(); } catch (Exception ignored) { }
-            if (isNewTab(t)) refreshNewTabPage();
+            if (isNewTab(t)) {
+                refreshNewTabPage();
+            } else if (backgroundAt > 0
+                    && System.currentTimeMillis() - backgroundAt
+                            > WAKE_AFTER_MS) {
+                // v6.5.1 wake-up: lambi neend ke baad live page
+                // ko jagao, taaki naya content bina refresh dikhe.
+                wakePage(t.web);
+            }
         }
+        backgroundAt = 0;
         updateChrome();
     }
 

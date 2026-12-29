@@ -14,6 +14,13 @@ One APK, two icons:
 3. Generated apps keep their own data, cookies and settings. The ⭐ control panel inside each generated app offers night mode, ad block, background play, picture-in-picture, desktop mode, history, app lock and more. The star can be dragged to either edge, where it half-hides.
 4. Auto-save writes each build's HTML, APK and icon to `Downloads/SP WEB OS/<AppName>/`, or to a folder you choose in Settings.
 
+## v6.5.1
+
+- **SP Browser zoom:** the menu has Zoom − / + / Reset with the current percent; every tab keeps its own zoom (pinch zoom is remembered too) and it survives session restore. Settings has a **Default zoom** for new tabs. Default zoom is included in backup Settings, per-tab zoom in History & open tabs.
+- **SP Browser desktop mode fix:** fresher desktop Chrome user agent, the page now lays out at desktop width (~980 CSS px, fitted to the screen) instead of phone width, and desktop navigator signals (platform, touch points, `userAgentData`) are presented — sites like WhatsApp Web should no longer stop at the mobile landing page. Turning desktop mode off restores the mobile view; background tabs reload in the new mode when you switch to them.
+- **Wake-up fix:** after a long time in the background, generated apps and SP Browser wake the page on resume (visibility/focus/online events) so live sites reconnect and new content appears without a manual refresh. Generated apps also get an optional **Refresh on resume** toggle in the ⭐ panel (off by default, so typed text is safe). Rebuild a generated app with this version to pick it up; it installs over the old build.
+- Installs over v6.5.0 (same stable signing) — your data stays.
+
 ## v6.5.0
 
 - **Stable signing:** SP WEB OS is now signed with a fixed release key (the keystore ships AES-encrypted as `release.keystore.enc.b64`; the password is a GitHub Actions secret). Updates install over the previous version and keep your data. One last step: uninstall the old version once before installing v6.5.0, because older builds were signed with throwaway debug keys.
